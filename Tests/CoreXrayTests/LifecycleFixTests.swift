@@ -308,6 +308,19 @@ final class LifecycleFixTests: XCTestCase {
         }
     }
 
+    // MARK: - Audit R5: the record means executing, never queued
+
+    func testQueuedCallsSetNoRecord() async throws {
+        let holder = Task.detached { EngineTransport.testHoldLane(method: "holder", seconds: 5) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let queued = Task.detached { EngineTransport.testHoldLane(method: "queued", seconds: 0.1) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let record = EngineTransport.currentOccupancy()
+        XCTAssertEqual(record?.method, "holder", "a queued call must not overwrite the executing call's record")
+        await holder.value
+        await queued.value
+    }
+
     // MARK: - Audit R5: health waits for a busy lane instead of crying wedged
 
     func testHealthWaitsForBusyLane() async throws {

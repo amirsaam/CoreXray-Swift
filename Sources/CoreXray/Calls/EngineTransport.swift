@@ -57,24 +57,27 @@ internal final class EngineTransport {
     }
 
     /// Runs `work` on the serial lane with an occupancy record held for
-    /// exactly the execution window. Queued waiters set nothing until
-    /// they enter, so a fresh record always means live work.
+    /// exactly the execution window. The record is set inside the lane
+    /// block, so queueing sets nothing: a present record always means a
+    /// call is executing right now, never that one is waiting behind it.
     private static func withLane<T>(method: String, _ work: () throws -> T) throws -> T {
-        let token: UInt64 = occupancyLock.withLock {
-            occupancyToken = occupancyToken &+ 1
-            occupancyMethod = method
-            occupancySince = Date()
-            return occupancyToken
-        }
-        defer {
-            occupancyLock.withLock {
-                if occupancyToken == token {
-                    occupancyMethod = nil
-                    occupancySince = nil
+        return try lane.sync {
+            let token: UInt64 = occupancyLock.withLock {
+                occupancyToken = occupancyToken &+ 1
+                occupancyMethod = method
+                occupancySince = Date()
+                return occupancyToken
+            }
+            defer {
+                occupancyLock.withLock {
+                    if occupancyToken == token {
+                        occupancyMethod = nil
+                        occupancySince = nil
+                    }
                 }
             }
+            return try work()
         }
-        return try lane.sync(execute: work)
     }
 
     /// Test seam: holds the lane (with an occupancy record) for `seconds`

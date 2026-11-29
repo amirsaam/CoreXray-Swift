@@ -165,7 +165,8 @@ is commentary.
    concurrent `start`/`stop` from two threads is a logic race this package
    does not referee: keep each session on one serial context. The lane is
    also why a wedged engine call cannot be cancelled from Swift. Bounds
-   (`deadline:`, `health()`'s ~5s cap) abandon the wait, never the call.
+   (`deadline:`, `health()`'s ~5s idle cap, longer only while the lane is
+   legitimately busy) abandon the wait, never the call.
 3. **Configuration is a JSON document; the package builds it from typed values.**
    The engine accepts exactly one thing: a complete JSON config. Every
    factory, assembly, and option exists to build that document without
@@ -675,8 +676,11 @@ Xray.shared.proxyConfiguration(_ source: XrayAssemblySource, remarks: String? = 
 - `version()` answers, for example, "26.10.29", the Xray-core build compiled
   into the framework. `health()` is the watchdog probe: false when nothing is
   running, true when an instance is up *and* answering, and a throw when the
-  bridge itself is wedged. Each call is bounded at ~5 seconds (a wedged call
-  throws `.timedOut`), so a stuck engine cannot hang the poll loop. Poll it
+  bridge itself is wedged. Idle or wedged, each call answers within ~5
+  seconds (a wedged call throws `.timedOut`), so a stuck engine cannot hang
+  the poll loop. When the bridge is legitimately busy (a launch or ping in
+  flight), the probe waits for that work first instead of timing out
+  against the queue, so one call can take up to ~25 seconds. Poll it
   on a timer; a throw means rebuild, not retry.
 - `findAvailablePorts` asks the engine for TCP ports nothing else on this
   machine is currently listening on. Nothing is killed or reserved. It is a

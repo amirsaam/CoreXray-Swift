@@ -69,15 +69,17 @@ extension Xray {
 
     /// Waits for a busy lane to free (polling the occupancy record every
     /// 100ms, up to 15s) instead of queueing a probe behind live work and
-    /// timing out on the queue. A new call taking the lane resets nothing:
-    /// the total wait from entry stays capped, so saturation still ends in
-    /// the wedged report from the probes, just later. Reads atomics only,
-    /// never the lane, so this adds no load to the work it waits for.
+    /// timing out on the queue. A call already older than the cap was
+    /// stuck before this check arrived, so there is nothing to wait out:
+    /// return at once and let the probe below confirm the wedge in ~5s.
+    /// Reads atomics only, never the lane, so this adds no load to the
+    /// work it waits for.
     private func waitForLaneIdle() {
         let cap: TimeInterval = 15
         let start = Date()
-        while EngineTransport.currentOccupancy() != nil,
+        while let busy = EngineTransport.currentOccupancy(),
               Date().timeIntervalSince(start) < cap {
+            if Date().timeIntervalSince(busy.since) >= cap { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
     }

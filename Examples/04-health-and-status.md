@@ -22,8 +22,10 @@ let v = try engine.version()
 
 ```swift
 // false when idle; true when an instance is up and the bridge round-trips;
-// throws .timedOut when the bridge itself is wedged. Each call is bounded
-// at ~5 seconds, so a stuck engine cannot hang the poll loop.
+// throws .timedOut when the bridge itself is wedged. Idle or wedged, each
+// call answers within ~5 seconds, so a stuck engine cannot hang the poll
+// loop. While the lane is legitimately busy (a launch or ping in flight)
+// the probe waits for that work first, up to ~25 seconds total.
 Timer.publish(every: 5, on: .main, in: .common).autoconnect().sink { _ in
     do {
         connected = try engine.health()
