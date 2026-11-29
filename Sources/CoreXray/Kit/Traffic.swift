@@ -336,11 +336,14 @@ public struct XrayTrafficMonitor: Sendable {
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
-        } catch is CancellationError {
-            // A cancelled poll loop must stay cancellable: don't wrap
-            // cooperative cancellation as a bridge failure.
-            throw CancellationError()
         } catch {
+            // A cancelled poll loop must stay cancellable: URLSession
+            // reports task cancellation as URLError(.cancelled), not as
+            // CancellationError, so map both instead of wrapping either
+            // as a bridge failure. Same rule as the subscription fetch.
+            if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                throw CancellationError()
+            }
             throw XrayError.bridgeFailed("metrics request to \(host):\(port) failed: \(error.localizedDescription)")
         }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
@@ -442,7 +445,22 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
             task?.cancel()
             epoch += 1
             let current = epoch
-            task = Task { [weak self] in await self?.run(epoch: current) }
+            // Copy the poll inputs out while self is strongly held. The
+            // task below captures only these values plus a weak self, so
+            // the loop never extends the watchdog's lifetime.
+            let pollMonitor = monitor
+            let pollInterval = interval
+            let pollStalledAfter = stalledAfter
+            let pollOnStall = onStall
+            task = Task { [weak self] in
+                await Self.run(
+                    monitor: pollMonitor,
+                    interval: pollInterval,
+                    stalledAfter: pollStalledAfter,
+                    onStall: pollOnStall,
+                    shouldRun: { [weak self] in self?.isCurrent(current) ?? false }
+                )
+            }
         }
     }
 
@@ -456,17 +474,34 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
         }
     }
 
-    private func run(epoch: Int) async {
-        func current() -> Bool { lock.withLock { epoch == self.epoch } }
+    /// Epoch check for one poll loop. Each call re-resolves the weak
+    /// reference from `start`, so the loop holds self strongly only for
+    /// this call, never across an await. False once stopped, restarted,
+    /// or deallocated.
+    private func isCurrent(_ candidate: Int) -> Bool {
+        lock.withLock { candidate == epoch }
+    }
+
+    /// The poll loop. Static so the task owns no watchdog reference:
+    /// `shouldRun` re-resolves a weak reference per check and the loop
+    /// stands down when it returns false. Same latching and restart
+    /// semantics as before, only the ownership changed.
+    private static func run(
+        monitor: XrayTrafficMonitor,
+        interval: TimeInterval,
+        stalledAfter: TimeInterval,
+        onStall: @Sendable () -> Void,
+        shouldRun: @Sendable () -> Bool
+    ) async {
         var last = try? await monitor.snapshot()
         // `ContinuousClock` needs iOS 16; `systemUptime` is monotonic
         // back to iOS 4, and a stall clock must never jump with the wall
         // clock anyway.
         var lastAdvance = ProcessInfo.processInfo.systemUptime
         var fired = false
-        while !Task.isCancelled, current() {
+        while !Task.isCancelled, shouldRun() {
             try? await Task.sleep(nanoseconds: trafficSleepNanoseconds(interval))
-            guard !Task.isCancelled, current() else { return }
+            guard !Task.isCancelled, shouldRun() else { return }
             // A failed snapshot counts the same as a stale one: the
             // endpoint answering nothing is the stall, whether the
             // engine died or only its listener did. No baseline, slow

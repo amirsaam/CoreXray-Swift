@@ -5,6 +5,15 @@ import XCTest
 // XrayMetrics-over-HTTP: the assembly writes the metrics/stats/policy sections,
 // the monitor parses /debug/vars, deltas turn snapshots into speed.
 
+// Sendable stall-fire counter for watchdog tests: the onStall closure is
+// @Sendable, so it cannot mutate a captured var directly.
+private final class StallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
+}
+
 final class TrafficTests: XCTestCase {
     private let minimalOutbounds = #"{"outbounds":[{"protocol":"freedom","tag":"direct"}]}"#
 
@@ -305,6 +314,97 @@ final class TrafficTests: XCTestCase {
             }
         } catch {
             XCTFail("expected XrayError, got \(error)")
+        }
+    }
+
+    // MARK: - Watchdog lifetime (CX-07)
+
+    // A listener that completes the TCP handshake and then never answers,
+    // so an HTTP read hangs until timeout or cancellation. No accept loop:
+    // the backlog holds the connection while the test cancels the read.
+    private func silentListener(on port: Int) -> Int32 {
+        let descriptor = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(port).bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0, "could not bind silent listener on \(port)")
+        XCTAssertEqual(listen(descriptor, 5), 0, "could not listen on \(port)")
+        return descriptor
+    }
+
+    func testWatchdogDeallocatesWhenDropped() async throws {
+        let port = try Xray.shared.verifyAvailablePorts(count: 1)[0]
+        let counter = StallCounter()
+        var dog: XrayTrafficWatchdog? = try Xray.shared.trafficWatchdog(
+            port: port, interval: 0.01, stalledAfter: 0.05, timeoutSeconds: 1
+        ) { counter.increment() }
+        weak var weakDog = dog
+        dog?.start()
+        dog = nil
+        for _ in 0 ..< 40 {
+            if weakDog == nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNil(weakDog, "dropping the watchdog must release it, the poll loop must not retain it")
+    }
+
+    func testDroppedWatchdogDoesNotFireAfterRelease() async throws {
+        let port = try Xray.shared.verifyAvailablePorts(count: 1)[0]
+        let releasedCounter = StallCounter()
+        var first: XrayTrafficWatchdog? = try Xray.shared.trafficWatchdog(
+            port: port, interval: 0.01, stalledAfter: 0.05, timeoutSeconds: 1
+        ) { releasedCounter.increment() }
+        weak var weakFirst = first
+        first?.start()
+        first = nil
+        // Control on the same closed port: proves the setup would fire
+        // for a live watchdog, so silence from the first one means the
+        // loop stood down instead of leaking.
+        let controlCounter = StallCounter()
+        let control = try Xray.shared.trafficWatchdog(
+            port: port, interval: 0.01, stalledAfter: 0.05, timeoutSeconds: 1
+        ) { controlCounter.increment() }
+        control.start()
+        defer { control.stop() }
+        var controlFired = false
+        for _ in 0 ..< 40 {
+            if controlCounter.value > 0 {
+                controlFired = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(controlFired, "control watchdog never fired, the stall setup is broken")
+        XCTAssertNil(weakFirst, "released watchdog did not deallocate")
+        XCTAssertEqual(releasedCounter.value, 0, "released watchdog fired after release")
+    }
+
+    // MARK: - Snapshot cancellation (CX-18)
+
+    func testSnapshotCancellationMapsToCancellationError() async throws {
+        let port = try Xray.shared.verifyAvailablePorts(count: 1)[0]
+        let listener = silentListener(on: port)
+        defer { close(listener) }
+        let monitor = XrayTrafficMonitor(port: port, timeoutSeconds: 30)
+        let attempt = Task { try await monitor.snapshot() }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        attempt.cancel()
+        do {
+            _ = try await attempt.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            // Cancelled mid-read: URLSession reports URLError(.cancelled)
+            // and snapshot must surface CancellationError, not bridgeFailed.
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
         }
     }
 
