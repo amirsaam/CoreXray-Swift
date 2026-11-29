@@ -133,21 +133,45 @@ public struct XrayTunEntry: Sendable {
     /// `xray.tun.fd`. A key already there wins and is never
     /// overwritten: the document is the caller's explicit statement,
     /// and an entry stomping a persisted descriptor would be the
-    /// opposite of the merge rule every other stage follows. When the
-    /// entry carries no descriptor an empty value is still written: the
-    /// engine applies document `env` through its own runtime (which
-    /// refreshes the cached copy), so the empty value overwrites a
-    /// descriptor an earlier TUN session left behind. The Go runtime
-    /// never sees process-side changes made after startup, so the
-    /// launch-time `unsetenv` below cannot clear that copy on its own.
-    /// Empty counts as missing everywhere else (preflight, the stale
-    /// check), so a descriptor-less document behaves exactly as before,
-    /// minus the stale fd.
+    /// opposite of the merge rule every other stage follows. Without a
+    /// descriptor nothing is written here; the `ensureEnvFD` backstop
+    /// below fills the explicitly empty value for descriptor-less tun
+    /// documents instead.
     func applyEnvironment(to config: inout XrayJSONObject) {
+        guard let fileDescriptor else { return }
         var env = config["env"]?.objectValue ?? [:]
         if env["xray.tun.fd"] == nil {
-            env["xray.tun.fd"] = .string(fileDescriptor.map { "\($0)" } ?? "")
+            env["xray.tun.fd"] = .string("\(fileDescriptor)")
         }
+        config["env"] = .object(env)
+    }
+
+    /// Whether a document needs the fd backstop: a `tun` inbound exists
+    /// but no descriptor is named in `env`. Non-string values count as
+    /// named (preflight already flags them as a construction bug).
+    static func missingEnvFD(in config: XrayJSONObject) -> Bool {
+        guard case .array(let inbounds) = config["inbounds"],
+              inbounds.contains(where: { $0.objectValue?["protocol"]?.stringValue == "tun" })
+        else { return false }
+        let env = config["env"]?.objectValue ?? [:]
+        return env["xray.tun.fd"] == nil
+    }
+
+    /// Backstop for every tun document, built or hand-written: when a
+    /// `tun` inbound exists but no descriptor is named, writes an
+    /// explicitly empty `xray.tun.fd`. The engine applies document `env`
+    /// through its own runtime (refreshing the cached copy), so the
+    /// empty value overwrites a descriptor an earlier TUN session left
+    /// behind. The Go runtime never sees process-side changes made after
+    /// startup, so the launch-time `unsetenv` below cannot clear that
+    /// copy on its own; only document `env` reaches it. Empty counts as
+    /// missing everywhere else (preflight, the stale check), so a
+    /// descriptor-less document behaves exactly as before, minus the
+    /// stale fd.
+    static func ensureEnvFD(in config: inout XrayJSONObject) {
+        guard missingEnvFD(in: config) else { return }
+        var env = config["env"]?.objectValue ?? [:]
+        env["xray.tun.fd"] = .string("")
         config["env"] = .object(env)
     }
 

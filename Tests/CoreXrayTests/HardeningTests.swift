@@ -943,6 +943,38 @@ final class HardeningTests: XCTestCase {
         XCTAssertNil(session.connectedSince)
     }
 
+    // MARK: - Audit R5 (review round 2): tun-fd backstop on every path
+
+    private var tunDocWithoutEnv: String {
+        #"{"log":{"loglevel":"warning"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+    }
+
+    func testRawTunDocumentWithoutEnvGainsEmptyFD() throws {
+        let session = shared.newSession()
+        let prepared = session.prepareDirectJSON(tunDocWithoutEnv)
+        let env = try decoded(prepared).objectValue?["env"]?.objectValue
+        XCTAssertEqual(env?["xray.tun.fd"], .string(""))
+    }
+
+    func testRawTunDocumentWithDescriptorLaunchesUntouched() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"xray.tun.fd":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let session = shared.newSession()
+        XCTAssertEqual(
+            session.prepareDirectJSON(doc), doc,
+            "a named descriptor must pass through byte-identical"
+        )
+        XCTAssertEqual(
+            session.prepareDirectJSON(minimalJSON), minimalJSON,
+            "a document without tun must pass through byte-identical"
+        )
+    }
+
+    func testBuildHandTunWithoutOptionsGainsEmptyFD() throws {
+        let config = try shared.newSession().build(.json(tunDocWithoutEnv))
+        let env = try decoded(config.json).objectValue?["env"]?.objectValue
+        XCTAssertEqual(env?["xray.tun.fd"], .string(""))
+    }
+
     // MARK: - Audit R6 (review round 2): validate leaves process env alone
 
     func testValidateDoesNotApplyDocumentEnv() throws {

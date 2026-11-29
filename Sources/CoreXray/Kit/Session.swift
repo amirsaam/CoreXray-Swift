@@ -429,6 +429,12 @@ public final class XraySession: @unchecked Sendable {
         if options.geoCheck {
             try Self.checkGeoAssets(in: dict)
         }
+        // Backstop for tun documents the options above did not author:
+        // a `tun` inbound from the source text or the transform with no
+        // descriptor named gets an explicitly empty `xray.tun.fd`, so the
+        // launch overwrites the descriptor an earlier TUN session left in
+        // the engine's cached copy. See `XrayTunEntry.ensureEnvFD`.
+        XrayTunEntry.ensureEnvFD(in: &dict)
         let text = try EngineTransport.serialize(.object(dict))
         log("assembled configuration (\(text.utf8.count) bytes)")
         return XrayConfig(json: text)
@@ -453,13 +459,14 @@ public final class XraySession: @unchecked Sendable {
     /// only when the launch succeeds, so engine-file tailing follows
     /// this run. A failed launch keeps the previous run's tail.
     public func start(_ config: XrayConfig) throws {
+        let json = prepareDirectJSON(config.json)
         try replaceRunningInstance()
         let generation = nextGeneration()
         let process = Self.currentProcessGeneration()
-        let dict = documentDict(from: config.json)
+        let dict = documentDict(from: json)
         if let dict { clearStaleTunDescriptorIfNeeded(for: dict) }
-        log("launching engine (\(config.json.utf8.count) bytes of configuration)")
-        try LifecycleCalls.launch(config.json)
+        log("launching engine (\(json.utf8.count) bytes of configuration)")
+        try LifecycleCalls.launch(json)
         if generation == currentGeneration() && process == Self.currentProcessGeneration() {
             if let dict { recordLogPaths(from: dict) }
             markLaunched()
@@ -481,17 +488,21 @@ public final class XraySession: @unchecked Sendable {
 
     /// Launches JSON text exactly as given: no conversion, no sniffing,
     /// no transform. For fully pre-built configs you control end to end.
-    /// The log section's file paths are adopted only on success, so
-    /// `recentEngineLogs` tails this run, never a failed attempt.
-    /// Starting again replaces a running instance first.
+    /// One exception: a `tun` inbound with no descriptor named gets an
+    /// explicitly empty `xray.tun.fd`, the same backstop `build` applies,
+    /// so the launch cannot inherit a stale descriptor from the engine's
+    /// cached copy. The log section's file paths are adopted only on
+    /// success, so `recentEngineLogs` tails this run, never a failed
+    /// attempt. Starting again replaces a running instance first.
     public func start(rawJSON json: String) throws {
+        let prepared = prepareDirectJSON(json)
         try replaceRunningInstance()
         let generation = nextGeneration()
         let process = Self.currentProcessGeneration()
-        let dict = documentDict(from: json)
+        let dict = documentDict(from: prepared)
         if let dict { clearStaleTunDescriptorIfNeeded(for: dict) }
-        log("launching engine from raw JSON (\(json.utf8.count) bytes)")
-        try LifecycleCalls.launch(json)
+        log("launching engine from raw JSON (\(prepared.utf8.count) bytes)")
+        try LifecycleCalls.launch(prepared)
         if generation == currentGeneration() && process == Self.currentProcessGeneration() {
             if let dict { recordLogPaths(from: dict) }
             markLaunched()
@@ -605,6 +616,21 @@ public final class XraySession: @unchecked Sendable {
     /// itself would pass.
     private func documentDict(from json: String) -> XrayJSONObject? {
         Self.tolerantDict(from: json)
+    }
+
+    /// Prepares a final document for a direct launch (no `build` runs on
+    /// the `XrayConfig`/`rawJSON` paths): applies the tun-fd backstop so
+    /// a hand-written tun document without `env` cannot inherit a stale
+    /// descriptor from the engine's cached copy. Returns the input
+    /// byte-identical when no tun inbound is present or a descriptor is
+    /// already named; only the missing-key case re-serializes. Internal
+    /// for the backstop tests.
+    internal func prepareDirectJSON(_ json: String) -> String {
+        guard let dict = Self.tolerantDict(from: json),
+              XrayTunEntry.missingEnvFD(in: dict) else { return json }
+        var fixed = dict
+        XrayTunEntry.ensureEnvFD(in: &fixed)
+        return (try? EngineTransport.serialize(.object(fixed))) ?? json
     }
 
     /// Strict decode first, comment-stripped fallback second, the one
