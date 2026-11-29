@@ -1,8 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Provider-side flows: liveness, fd handoff, start deadlines, asset upkeep,
-// and the assembly-time guards that keep a bad document from ever launching.
+// Provider flows: liveness, fd handoff, deadlines, asset upkeep, assembly guards.
 
 final class ProviderFlowTests: XCTestCase {
     private var tempDir: URL!
@@ -93,12 +92,12 @@ final class ProviderFlowTests: XCTestCase {
     // MARK: - Asset upkeep
 
     func testFetchMissingSkipsPresentFiles() async throws {
-        // Both Xray databases begin with protobuf field 1, wiretype 2.
+        // Both databases start with protobuf field 1, wiretype 2.
         let framing = Data([0x0A, 0x02, 0x00, 0x00])
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         try framing.write(to: tempDir.appendingPathComponent("geoip.dat"))
         try framing.write(to: tempDir.appendingPathComponent("geosite.dat"))
-        // Unreachable sources must never be touched: nothing is missing.
+        // Nothing missing, so unreachable sources stay untouched.
         try await Xray.shared.geoDownloader().fetchMissing(
             [.geosite, .geoip], into: tempDir, geoIPURL: unreachable, geoSiteURL: unreachable
         )
@@ -127,8 +126,7 @@ final class ProviderFlowTests: XCTestCase {
     }
 }
 
-// KVC stand-ins for a packet flow: the helper only touches `socket` and
-// `socket.fileDescriptor`, so these two properties are the whole contract.
+// KVC stand-ins: only `socket` and `socket.fileDescriptor` are read.
 private final class FakeSocket: NSObject {
     @objc var fileDescriptor: Int32
     init(_ fd: Int32) { fileDescriptor = fd }

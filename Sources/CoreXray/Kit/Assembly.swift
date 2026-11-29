@@ -1,9 +1,7 @@
 import Foundation
 
-// Describe what you want. Get a working document.
-// XrayAssembly sets entries and standards. It resolves tags.
-// It delegates to the XraySession pipeline.
-// Everything below composes with the low-level options.
+// High-level document builder. Sets entries and standards and resolves tags.
+// Delegates to the XraySession pipeline. Composes with session options.
 
 /// A local SOCKS entry point. Present by default; set to nil for a
 /// document without one.
@@ -150,11 +148,9 @@ public struct XrayAssemblyDNSRelay: Sendable {
 }
 
 /// What an assembly builds from: a server description, never a finished
-/// document. Share links are converted through the engine; a single
-/// outbound object is wrapped as the outbounds as-is. A full
-/// configuration document is rejected. That document already runs.
-/// Pass it to `Xray.shared.configuration(.json(...))` or hand it
-/// to a session instead of assembling around it.
+/// document. Share links convert through the engine; one outbound object
+/// becomes the outbounds. Full documents are rejected; run them via
+/// `Xray.shared.configuration(.json(...))` or a session.
 public enum XrayAssemblySource: Sendable {
     /// Proxy share links: one `vless://`, `trojan://`, `ss://`, or
     /// `socks://` link, many newline-separated, or a base64 blob of
@@ -206,18 +202,15 @@ public struct XrayAssembly {
     /// (`xray.location.asset`, `xray.tun.fd`), forwarded to the session
     /// options. Document values win over these on key conflicts.
     public var environment: [String: String]?
-    /// Fail-fast geo gate over the assembled document. Disable only when
-    /// you checked the databases yourself. References the engine cannot
-    /// resolve fail at traffic time, not at launch.
+    /// Fail-fast geo gate over the assembled document. Unresolvable
+    /// `geosite:`/`geoip:` references fail at traffic time when disabled.
     public var geoCheck: Bool
-    /// Where assembly routing warnings go. It reports unknown outbound tags
-    /// and match-alls starving `final`. Assembly builds on a throwaway
-    /// session. Without this callback the warnings die with it.
-    /// With it they reach your log. Nil (default) drops them.
+    /// Receives assembly routing warnings: unknown outbound tags and
+    /// match-alls starving `final`. Built on a throwaway session; nil
+    /// (default) drops them.
     public var diagnostics: ((String) -> Void)?
-    /// Final patch after everything else. It sees the fully assembled
-    /// document, so it overrules every setting above, including sniffing
-    /// and routing. Same position as the low-level transform, for
+    /// Final patch over the fully assembled document. Overrules all settings
+    /// above. Runs at the same position as the low-level transform; use for
     /// schema-exotic keys.
     public var patch: ((inout XrayJSONObject) -> Void)?
 
@@ -371,10 +364,9 @@ public struct XrayAssembly {
     }
 }
 
-// Value factories for local inbound entries. Ports are checked here so a
-// typo fails fast instead of surfacing as an engine bind error. The
-// check runs at construction: the returned values stay mutable, so a
-// A port changed afterwards belongs to the caller. Re-check it before launch.
+// Value factories for local inbound entries. Ports are validated at
+// construction and throw instead of failing as an engine bind error.
+// Returned values stay mutable; re-check a changed port before launch.
 extension Xray {
     public func socksEntry(
         tag: String = "socks-in",

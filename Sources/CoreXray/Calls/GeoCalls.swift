@@ -1,7 +1,7 @@
 import Foundation
 
-// Geo database inventory. The download itself (`XrayGeoDownloader`) needs
-// no engine; only the inventory read goes through here.
+// Geo database inventory. Downloads need no engine; only the inventory read
+// goes through here.
 
 internal final class GeoCalls {
     /// Never instantiated: all members are static.

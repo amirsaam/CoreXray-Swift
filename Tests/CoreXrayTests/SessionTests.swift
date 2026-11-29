@@ -1,8 +1,8 @@
 import XCTest
 @testable import CoreXray
 
-// XraySession assembly without launching: sniffing injection, transforms,
-// dry-runs, logging. No engine contact except share-link conversion.
+// Session assembly without launching: sniffing, transforms, logging.
+// Share-link conversion needs no running engine.
 
 final class SessionTests: XCTestCase {
     private let minimalJSON = """
@@ -156,13 +156,11 @@ final class SessionTests: XCTestCase {
             $0["tag"]?.stringValue == "tunIn"
         } ?? .null
         XCTAssertEqual(entry["settings"], .object(["mtu": .int(1500)]))
-        // Default entries carry no sniffing of their own: with no session
-        // sniffing either, no key is written (minimal stays minimal).
+        // Default entries carry no sniffing when session sniffing is also nil.
         XCTAssertNil(entry["sniffing"])
-        // No descriptor, so the document carries an explicitly empty fd:
-        // the apply step overwrites any stale descriptor the engine's
-        // cached copy still holds, and empty counts as missing everywhere
-        // else. Proxy-mode documents (no tun option at all) carry no env.
+        // No descriptor, so the document carries an empty fd to overwrite a
+        // stale cached descriptor. Empty counts as missing elsewhere; proxy
+        // documents without tun carry no env.
         XCTAssertEqual(value["env"], .object(["xray.tun.fd": .string("")]))
     }
 
@@ -204,11 +202,8 @@ final class SessionTests: XCTestCase {
     }
 
     func testTunWithoutDescriptorClearsAtLaunch() async throws {
-        // The engine applies document env into its process at launch and
-        // never unsets; a descriptor from an earlier tunnel session must not
-        // hijack the next fd-less launch. Building alone is pure and leaves
-        // the process env untouched; launching clears the stale descriptor.
-        // (The instant override stands in for the bridge: no engine runs.)
+        // Launch clears stale descriptors; build alone leaves process env alone.
+        // The override stands in for the bridge: no engine runs.
         setenv("xray.tun.fd", "99", 1)
         setenv("XRAY_TUN_FD", "99", 1)
         defer {
@@ -309,8 +304,7 @@ final class SessionTests: XCTestCase {
         )
         let config = try session.build(.json(minimalJSON), options: .init(
             routing: routing,
-            // Wire-shape test: the geo references are spellings under test,
-            // not files that need to exist.
+            // Geo spellings under test, not files that must exist.
             geoCheck: false
         ))
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
@@ -323,10 +317,8 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(value["routing"]?["rules"]?[1]?["protocol"], .array([.string("http"), .string("tls")]))
         XCTAssertEqual(value["routing"]?["rules"]?[1]?["inboundTag"], .array([.string("tunIn")]))
         XCTAssertEqual(value["routing"]?["rules"]?[1]?["outboundTag"], .string("direct"))
-        // No "final" key (the engine ignores it): the destination arrives
-        // as a trailing `network: "tcp,udp"` rule instead — the engine
-        // rejects a condition-less rule, and every connection it routes is
-        // TCP or UDP.
+        // No `final` key: the destination arrives as a trailing
+        // `network: "tcp,udp"` rule, which the engine accepts.
         XCTAssertNil(value["routing"]?["final"])
         let lastRule = value["routing"]?["rules"]?.arrayValue?.last
         XCTAssertEqual(lastRule?["type"], .string("field"))
@@ -352,8 +344,7 @@ final class SessionTests: XCTestCase {
 
     func testUntaggedProxyGetsProxyTag() throws {
         let session = XraySession()
-        // A real proxy without a tag earns the name: later stages agree
-        // on "proxy" for it.
+        // Real proxy without a tag earns one; later stages agree on "proxy".
         let proxied = #"{"inbounds":[],"outbounds":[{"protocol":"vless","settings":{}}]}"#
         let config = try session.build(.json(proxied), options: .init(routing: XrayRouting(final: .proxy)))
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
@@ -364,8 +355,8 @@ final class SessionTests: XCTestCase {
 
     func testFreedomNeverMasqueradesAsProxy() throws {
         let session = XraySession()
-        // Labelling a freedom outbound "proxy" once sent tunnel traffic
-        // around the tunnel. Now it throws and names the fix instead.
+        // Labelling freedom "proxy" would bypass the tunnel; it throws and
+        // names the fix.
         let bare = #"{"inbounds":[],"outbounds":[{"protocol":"freedom"}]}"#
         XCTAssertThrowsError(
             try session.build(.json(bare), options: .init(routing: XrayRouting(final: .proxy)))
@@ -421,13 +412,9 @@ final class SessionTests: XCTestCase {
     // MARK: - Live TUN file-descriptor hand-off
 
     func testTunLaunchesWithHandedOffDescriptor() throws {
-        // Proves the `xray.tun.fd` carrier works against the shipped stock
-        // engine: the pipe's read end is offered the way NetworkExtension
-        // would offer a utun descriptor, and the engine launches with it
-        // instead of creating an interface of its own. Creating a utun
-        // itself fails unprivileged ("operation not permitted") — which is
-        // exactly why interfaces are handed over rather than created — so a
-        // successful start proves the descriptor was adopted, not ignored.
+        // Pipe read end stands in for a utun descriptor; launch must adopt it
+        // instead of creating an interface. Unprivileged utun creation fails,
+        // which is why descriptors are handed over.
         try Xray.shared.stop()
         var fds: [Int32] = [0, 0]
         guard pipe(&fds) == 0 else {
@@ -447,11 +434,9 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(try session.isRunning())
     }
 
-    /// Opens one utun interface through the same control socket Xray-core's
-    /// darwin tun code uses; no privileged operations involved.
+    /// Opens one utun interface through the control socket Xray-core uses.
     private static func openUtunDevice() throws -> Int32 {
-        /// `_IOWR('N', 132, struct ctl_info)` — the kernel's id-lookup ioctl.
-        /// Not a plain constant on the Swift side, hence spelled out.
+    /// `_IOWR('N', 132, struct ctl_info)`: kernel id-lookup ioctl.
         let ctlIOCGInfo: UInt = 0xC064_4E84
 
         var info = ctl_info()

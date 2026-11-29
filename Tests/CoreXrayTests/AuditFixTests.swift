@@ -1,10 +1,8 @@
 import XCTest
 @testable import CoreXray
 
-// Third-party audit follow-ups: restart semantics, deadline bounds, provider
-// preflight gaps, TUN defaults, log-path retention, one-sided traffic,
-// sniffing inheritance, the XrayDNS relay route, ping sentinel handling,
-// geo candidate order, the timedOut case, and watchdog restart behavior.
+// Audit follow-ups: restarts, bounds, preflight, TUN, logs, traffic,
+// sniffing, relay route, ping sentinels, geo order, timeout, watchdog.
 
 final class AuditFixTests: XCTestCase {
     private var tempDir: URL!
@@ -35,7 +33,7 @@ final class AuditFixTests: XCTestCase {
         try session.start(rawJSON: minimalJSON)
         XCTAssertTrue(try session.isRunning())
         XCTAssertNotNil(session.connectedSince)
-        // Same session, second launch: no AlreadyRunning, engine still up.
+        // Second launch on the same session replaces the first.
         try session.start(rawJSON: minimalJSON)
         XCTAssertTrue(try session.isRunning())
         XCTAssertNotNil(session.connectedSince)
@@ -55,9 +53,8 @@ final class AuditFixTests: XCTestCase {
     // MARK: - H4: "auto" mirrors the engine's own implication
 
     func testTunFDEmitsAutoInterface() throws {
-        // `TunConfig.Build` implies "auto" when a routing table is set
-        // without an explicit interface; the wire says it outright, so the
-        // document shows what the engine will do.
+        // Engine implies "auto" for a routing table without an explicit
+        // interface; the wire states it outright.
         let tun = try Xray.shared.tun(
             autoSystemRoutingTable: ["0.0.0.0/0"], fileDescriptor: 7
         )
@@ -70,8 +67,8 @@ final class AuditFixTests: XCTestCase {
     }
 
     func testTunFDWithoutTableWritesNoAutoInterface() throws {
-        // Without a table the engine leaves the key unset — and forcing
-        // "auto" there breaks descriptor hand-off, so this does not.
+        // Without a table the key stays unset; forcing "auto" would break
+        // descriptor hand-off.
         let tun = try Xray.shared.tun(fileDescriptor: 7)
         let config = try Xray.shared.newSession().build(
             .json(minimalJSON), options: Xray.shared.options(tun: tun)
@@ -110,10 +107,10 @@ final class AuditFixTests: XCTestCase {
             inbound: ["tun-in": XrayTrafficCounter(up: 100, down: 200)],
             outbound: ["proxy": XrayTrafficCounter(up: 60, down: 140)]
         )
-        // Totals double-count (inbound + outbound sides of the same bytes).
+        // Totals double-count both sides of the same bytes.
         XCTAssertEqual(first.totalUp, 160)
         XCTAssertEqual(first.totalDown, 340)
-        // One-sided counters count the outbound side only.
+        // One-sided counters read the outbound side only.
         XCTAssertEqual(first.uplink, 60)
         XCTAssertEqual(first.downlink, 140)
         let later = XrayTrafficSnapshot(
@@ -207,7 +204,7 @@ final class AuditFixTests: XCTestCase {
         let relayRules = rules.filter {
             $0["inboundTag"]?.arrayValue?.compactMap { $0.stringValue } == ["dns-in"]
         }
-        // The user's rule plus the trailing match-all final; no injected twin.
+        // User rule plus trailing match-all final; no injected twin.
         XCTAssertEqual(relayRules.count, 1)
     }
 
@@ -243,7 +240,7 @@ final class AuditFixTests: XCTestCase {
             rules: [Xray.shared.routingRule(domains: ["geosite:category-ads-all"], destination: .direct)],
             final: .direct
         )
-        // Geo check on: the underscore spelling must locate the database.
+        // Underscore spelling must locate the database with geo check on.
         _ = try Xray.shared.newSession().build(.json(json), options: Xray.shared.options(routing: routing))
     }
 
@@ -275,9 +272,7 @@ final class AuditFixTests: XCTestCase {
 
     func testDeadlineExceededThrowsTimedOut() async throws {
         let session = Xray.shared.newSession()
-        // Semaphore gate, not a fixed sleep: the launch cannot win early
-        // no matter how slow the runner is; the timer only has to fire
-        // within the backstop.
+        // Semaphore gate: launch cannot win early on a slow runner.
         let release = DispatchSemaphore(value: 0)
         session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
         defer { session.launchOverride = nil }

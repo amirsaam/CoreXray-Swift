@@ -1,8 +1,8 @@
 import Foundation
 
-// Engine lifecycle and identity: version, state, launch, stop, and the raw
-// escape hatch. It performs no validation. The Kit layer in
-// `Kit/Lifecycle.swift` and `XraySession` decide when these run.
+// Engine lifecycle and identity: version, state, launch, stop, raw request.
+// No validation here.
+
 
 internal final class LifecycleCalls {
     /// Never instantiated: all members are static.
@@ -24,8 +24,7 @@ internal final class LifecycleCalls {
         try EngineTransport.ask(.engineState, as: EngineState.self).running
     }
 
-    /// Async variants: same calls, no parked pool thread. Async start
-    /// paths use these; sync paths keep the variants above.
+    /// Async variants: same calls, no parked pool thread.
     internal static func versionAsync() async throws -> String {
         try await EngineTransport.askAsync(.engineVersion, as: EngineVersion.self).version
     }
@@ -51,7 +50,6 @@ internal final class LifecycleCalls {
     }
 
     internal static func rawRequest(_ request: String) throws -> String {
-        // Size-checked inside the transport, against the final text.
         let response = try EngineTransport.rawCall(request, source: "rawRequest")
         try EngineTransport.resolvedStatus(
             envelope: EngineTransport.envelope(of: response, as: XrayJSONValue?.self)

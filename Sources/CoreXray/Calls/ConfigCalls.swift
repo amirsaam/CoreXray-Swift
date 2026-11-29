@@ -1,9 +1,8 @@
 import Foundation
 
-// Share-link conversion both ways, config validation, and subscription
-// unwrapping. Entries the engine cannot build are dropped inside the engine;
-// the "no valid outbound" failure is reported as `.engineFailed` here and is
-// reworded by the Kit layer.
+// Share-link conversion, config validation, and subscription unwrapping.
+// Dropped entries die inside the engine; an empty conversion reports as
+// `.engineFailed` for the Kit layer to reword.
 
 internal final class ConfigCalls {
     /// Never instantiated: all members are static.
@@ -26,8 +25,7 @@ internal final class ConfigCalls {
     }
 
     internal static func links(from json: String) throws -> String {
-        // Strict: an answer without links is a broken answer, and an
-        // empty string back would look like "no routable outbounds".
+        // Strict: no links is a broken answer, not an empty feed.
         let links = try EngineTransport.ask(
             .shareLinksFromConfig,
             payload: Xray.ConfigPayload(xrayJson: json),
@@ -49,9 +47,8 @@ internal final class ConfigCalls {
     }
 
     internal static func decodeText(_ text: String, ageSecret: String?) throws -> String {
-        // Pasted subscriptions carry stray newlines; the engine detects
-        // Age armor is detected by its header. Trim first. A base64 blob loses
-        // nothing, and armor detection stops depending on paste hygiene.
+        // Trim first: pasted input carries stray newlines; armor is detected
+        // by header and base64 loses nothing when trimmed.
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return try EngineTransport.ask(
             .decodeSubscription,
@@ -68,9 +65,8 @@ extension Xray {
 
         init(text: String, ageSecret: String?) {
             self.text = text
-            // An empty secret is no secret: trim and normalize to nil so
-            // the wire carries either a real secret or no `age` key at
-            // all, never whitespace that fails server-side as a key.
+            // Empty secret normalizes to nil, so the wire carries a real
+            // secret or no `age` key, never whitespace.
             let trimmed = ageSecret?.trimmingCharacters(in: .whitespacesAndNewlines)
             self.age = trimmed.flatMap { $0.isEmpty ? nil : AgeSecret(secretKey: $0) }
         }

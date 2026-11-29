@@ -1,12 +1,8 @@
 import XCTest
 @testable import CoreXray
 
-// Critical + high audit fixes: the deadline timeout must stop its
-// orphan (not skip cleanup because the timeout itself is an XrayError),
-// every start path must bump the launch epoch, log paths are adopted at
-// launch success (never at build), build never touches process state,
-// the stale TUN descriptor is cleared at launch, a superseded launch
-// stamps nothing, and unparseable feeds are rejected before downloading.
+// Lifecycle fixes: deadline cleanup, epochs, log adoption, pure build,
+// stale fd clearing, superseded launches, feed rejection.
 final class LifecycleFixTests: XCTestCase {
     private var tempDir: URL!
     private let minimalJSON = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
@@ -44,10 +40,7 @@ final class LifecycleFixTests: XCTestCase {
 
     func testTimeoutCompensationStopsOrphan() async throws {
         let session = Xray.shared.newSession()
-        // Gate the launch on a semaphore instead of a fixed sleep: the
-        // launch can never win the deadline race early, so a slow CI
-        // runner cannot flip this test — the 50ms timer only has to fire
-        // within the 30s backstop below.
+        // Semaphore gate: launch cannot win early on a slow runner.
         let release = DispatchSemaphore(value: 0)
         session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
         defer { session.launchOverride = nil }
@@ -59,8 +52,8 @@ final class LifecycleFixTests: XCTestCase {
                 return XCTFail("wrong error: \(error)")
             }
         }
-        // Release the orphan: the parked compensation must settle it,
-        // then stop the idle engine.
+        // Release the orphan; parked compensation settles it, then stops the
+        // idle engine.
         release.signal()
         try await wait(for: {
             session.recentLogs().contains(where: { $0.contains("engine stopped") })
@@ -73,8 +66,7 @@ final class LifecycleFixTests: XCTestCase {
 
     func testStaleTimeoutCannotKillFreshStart() async throws {
         let session = Xray.shared.newSession()
-        // Same semaphore gate as above: the timer only has to fire
-        // within the 30s backstop, so CI load cannot flip the race.
+        // Same gate: timer only has to fire within the backstop.
         let release = DispatchSemaphore(value: 0)
         session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
         do {
@@ -86,11 +78,10 @@ final class LifecycleFixTests: XCTestCase {
             }
         }
         session.launchOverride = nil
-        // Fresh sync start on the real engine: bumps the epoch, so the
-        // stale compensation above must stand down when the orphan settles.
+        // Fresh sync start bumps the epoch, so stale compensation stands down.
         try session.start(rawJSON: minimalJSON)
-        // Release only after the fresh start: the orphan is guaranteed
-        // unsettled while the new instance comes up.
+        // Release after the fresh start; the orphan is unsettled while the
+        // new instance comes up.
         release.signal()
         try await Task.sleep(nanoseconds: 1_000_000_000)
         XCTAssertTrue(try session.isRunning())
@@ -129,8 +120,8 @@ final class LifecycleFixTests: XCTestCase {
     }
 
     func testFailedLaunchKeepsPreviousTail() async throws {
-        // A successful run first, adopting its log file; then a launch
-        // that fails must not clobber the recorded paths.
+        // Good run first, adopting its file; a failing launch must not
+        // clobber recorded paths.
         let goodFile = tempDir.appendingPathComponent("good-error.log")
         try "good run\n".write(to: goodFile, atomically: true, encoding: .utf8)
         let session = Xray.shared.newSession()
@@ -139,9 +130,8 @@ final class LifecycleFixTests: XCTestCase {
         try session.start(rawJSON: goodJSON)
         let adopted = try session.recentEngineLogs(.error, lines: 5)
         XCTAssertTrue(adopted.contains(where: { $0.contains("good run") }))
-        // Rebuild with a different log file but fail the launch through
-        // the deadline path (the only path with a launch seam): the
-        // recorded path must still be the good run's.
+        // Rebuild with another log file but fail through the deadline path;
+        // the recorded path must still be the good run.
         let badFile = tempDir.appendingPathComponent("bad-error.log")
         try "bad run\n".write(to: badFile, atomically: true, encoding: .utf8)
         let badOptions = Xray.shared.options(log: Xray.shared.log(error: badFile.path))
@@ -174,9 +164,8 @@ final class LifecycleFixTests: XCTestCase {
         XCTAssertEqual(String(cString: getenv("xray.tun.fd")), "999")
         XCTAssertEqual(String(cString: getenv("XRAY_TUN_FD")), "888")
         let object = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        // Build stays process-pure (the assertions above), but the document
-        // carries an explicitly empty fd so the launch overwrites the stale
-        // descriptor in the engine's cached copy too.
+        // Build stays pure, but the document carries an empty fd so launch
+        // overwrites a stale cached descriptor too.
         XCTAssertEqual(object["env"], .object(["xray.tun.fd": .string("")]))
     }
 
@@ -197,8 +186,7 @@ final class LifecycleFixTests: XCTestCase {
     }
 
     func testLaunchKeepsDocumentDescriptor() async throws {
-        // A descriptor the document carries wins: a stale process fd is
-        // irrelevant, and the document's own entry stays untouched.
+        // Document descriptor wins; stale process fd stays untouched.
         setenv("xray.tun.fd", "999", 1)
         let tun = try Xray.shared.tun(fileDescriptor: 7)
         let session = Xray.shared.newSession()
@@ -221,8 +209,7 @@ final class LifecycleFixTests: XCTestCase {
 
     func testLateSuccessAfterStopDoesNotStamp() async throws {
         let session = Xray.shared.newSession()
-        // Semaphore gate: the launch settles only when released, so the
-        // stop below always lands first no matter how slow the runner is.
+        // Semaphore gate: stop always lands before the launch settles.
         let release = DispatchSemaphore(value: 0)
         session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
         defer { session.launchOverride = nil }
@@ -239,8 +226,7 @@ final class LifecycleFixTests: XCTestCase {
 
     func testDeadlineBoundsTheWait() async throws {
         let session = Xray.shared.newSession()
-        // Semaphore gate: the timer cannot lose to the launch no matter
-        // how slow the runner is; it only has to fire within the backstop.
+        // Semaphore gate: timer only has to fire within the backstop.
         let release = DispatchSemaphore(value: 0)
         session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
         defer { session.launchOverride = nil }
@@ -324,8 +310,8 @@ final class LifecycleFixTests: XCTestCase {
     // MARK: - Audit R5: health waits for a busy lane instead of crying wedged
 
     func testHealthWaitsForBusyLane() async throws {
-        // Held past the 5s probe timeout: without the busy-wait the probe
-        // would queue, time out, and report a wedge that never existed.
+        // Held past the probe timeout: without busy-wait the probe would
+        // queue and report a wedge that never existed.
         let holder = Task.detached { EngineTransport.testHoldLane(seconds: 7) }
         try await Task.sleep(nanoseconds: 500_000_000)
         let start = Date()

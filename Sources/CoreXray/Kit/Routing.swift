@@ -1,14 +1,12 @@
 import Foundation
 
-// The routing section of an Xray configuration, typed. Everything passes
-// through verbatim: domains accept geosite:, full:, domain:, and regexp:
-// forms; ips accept geoip: and CIDR forms; the engine validates them.
+// Typed routing section. Domains accept geosite:, full:, domain:, and regexp:
+// forms; ips accept geoip: and CIDR forms; the engine validates values.
 
-/// Where routed traffic goes. The named cases are resolved at assembly
-/// time: `proxy` becomes the converted outbound's tag, the rest become
-/// standard outbounds (`direct`, `block`, `dns-out`) that are added to
-/// the document automatically when referenced but missing. `custom`
-/// passes a tag through verbatim. It must already exist.
+/// Where routed traffic goes. Named cases resolve at assembly time:
+/// `proxy` becomes the converted outbound tag; the rest become standard
+/// outbounds added when referenced but missing. `custom` passes a tag
+/// through verbatim, which must already exist.
 public enum XrayDestination: Sendable {
     /// The converted proxy server (first outbound).
     case proxy
@@ -68,9 +66,8 @@ public struct XrayRoutingRule: Sendable {
     /// Where the match goes.
     public var destination: XrayDestination?
 
-    /// A rule with no match conditions: the engine rejects it ("no
-    /// effective fields", verified live, with or without a
-    /// destination. The trailing `final` catch-all carries `network:
+    /// A rule with no match conditions. The engine rejects it as having no
+    /// effective fields. The trailing `final` catch-all carries `network:
     /// "tcp,udp"`, so it never trips this.
     var isIneffective: Bool {
         domains.isEmpty && ips.isEmpty && port == nil && network == nil
@@ -161,12 +158,9 @@ public struct XrayRouting: Sendable {
 
     public var domainStrategy: XrayRoutingDomainStrategy?
     public var rules: [XrayRoutingRule]
-    /// Where traffic no rule matched goes. The engine has no `final`
-    /// field, so this is written as a trailing `network: "tcp,udp"`
-    /// rule. Every connection the engine routes is TCP or UDP, so it
-    /// catches the leftovers exactly where `final` promises. (A truly
-    /// condition-less rule is rejected by the engine as having no
-    /// effective fields, hence the network condition.)
+    /// Where unmatched traffic goes. Written as a trailing `network:
+    /// "tcp,udp"` rule because the engine has no `final` field and rejects
+    /// a condition-less rule.
     public var final: XrayDestination?
 
     internal init(
@@ -191,11 +185,9 @@ public struct XrayRouting: Sendable {
     func wireObject(proxyTag: String) -> XrayJSONObject {
         var rules = self.rules
         if let final {
-            // No `final` on the wire: a trailing `network: "tcp,udp"`
-            // field rule catches the leftovers exactly where `final`
-            // promises. The network condition is load-bearing. The
-            // engine rejects a condition-less rule ("no effective
-            // fields"). It matches everything the engine routes.
+            // No `final` on the wire: trailing `network: "tcp,udp"` catches
+            // leftovers. The network condition is load-bearing; the engine
+            // rejects a condition-less rule.
             rules.append(XrayRoutingRule(network: "tcp,udp", destination: final))
         }
         var section: XrayJSONObject = ["rules": .array(rules.map { .object($0.wireObject(proxyTag: proxyTag)) })]

@@ -1,7 +1,6 @@
 # Contributing to CoreXray-Swift
 
-This file is for maintainers and contributors. If you just use the package,
-you never need anything in here. See `README.md` and `Examples/`.
+For maintainers and contributors. Consumers use `README.md` and `Examples/`.
 
 ## Ground rules
 
@@ -9,35 +8,34 @@ you never need anything in here. See `README.md` and `Examples/`.
   with `-Xswiftc -warnings-as-errors`, plus the iOS and tvOS Simulator
   availability builds.
 - Clean-break versioning: no `@available` shims, no deprecated aliases. A
-  rename removes the old name; consumers pin with `.upToNextMinor` so Swift
-  patches flow without surprises.
-- The typed API covers daily VPN-app needs; everything else goes through raw
-  JSON (`configuration(.json(...))`, `transform`, `patch`), which never needs
-  updating when upstream adds fields.
+  rename removes the old name; consumers pin with `.upToNextMinor`.
+- The typed API covers VPN-app needs; everything else goes through raw
+  JSON (`configuration(.json(...))`, `transform`, `patch`), which requires
+  no update when upstream adds fields.
 
 ## Versioning and core updates
 
-How a new core reaches consumers:
+Core update flow:
 
 1. A nightly check compares the core pinned in `Package.swift` with
-   XTLS/libXray's latest release. When upstream moved, it opens a PR from a
+   XTLS/libXray's latest release. On change, it opens a PR from a
    `core/v<version>` branch that changes exactly two manifest lines (url +
    checksum) and pastes upstream's release notes into the PR body. libXray
-   itself ships no notes, so they come from the matching Xray-core release,
-   stripped of sponsor/donation boilerplate, auto-translated to English with
-   the original collapsed below (translation is best-effort; if it fails the
-   original goes in with a notice). Those notes are what tells you whether
-   the Swift layer needs changes.
-2. This workflow's verify job builds and tests the bumped pin on macOS,
-   including the tripwire asserting the engine still answers our
-   `apiVersion: 3` envelope. (The PR's own Checks stay empty: GitHub does
+   itself ships no notes, so notes come from the matching Xray-core
+   release, stripped of sponsor/donation boilerplate, auto-translated to
+   English with the original collapsed below (translation is best-effort;
+   on failure the original is included with a notice). These notes tell
+   whether the Swift layer needs changes.
+2. The workflow verify job builds and tests the bumped pin on macOS,
+   including the tripwire asserting the engine still answers the
+   `apiVersion: 3` envelope. (The PR Checks stay empty: GitHub does
    not run workflows for token-opened PRs.)
 3. If the Swift layer needs changes, commit them onto the branch; if not,
    merge as-is.
 4. Merging changes nothing for consumers. No tag, no release, no automation
    past the merge. A PR is a pin update, never a release.
 
-Cutting a release (maintainer): pick the numbers. Take the epoch from the pinned
+Cutting a release (maintainer): take the epoch from the pinned
 core (`26.11.9` → `261109`), keep the Swift major/minor unchanged unless the
 Swift code changed since the last tag, then push the tag:
 
@@ -46,13 +44,12 @@ git tag 261109.1.1
 git push origin 261109.1.1
 ```
 
-The push drafts the release for you (`Draft release notes` workflow): a
-**draft** named `v261109.1.1` in the house format. It has a bold title, Core/Swift
+The push drafts the release (`Draft release notes` workflow): a
+**draft** named `v261109.1.1` in the house format, with a bold title, Core/Swift
 lines, `NEW` / `CHANGES` / `FIXES` pre-filled with the "contains no …"
 lines, and a Full Changelog compare link. Fill the three sections, then
-publish the draft by hand. The workflow never publishes anything itself;
-if the release already exists it does nothing, so re-pushing a tag is
-safe.
+publish the draft by hand. The workflow never publishes; if the release
+already exists it does nothing, so re-pushing a tag is safe.
 
 Tag pushes run the CI suite on the tag, so a red commit is still caught. Delete the tag and release if that happens and re-cut. The release name
 keeps the `v` prefix (`v261031.1.0`); the tag itself is bare.
@@ -72,8 +69,8 @@ once (simulators cannot do this):
 - tvOS Simulator build exists in CI, but first launch on a real tvOS device
   after any core bump.
 
-You can also trigger the check from the Actions tab with workflow_dispatch
-if you want the newest engine before the next midnight.
+Trigger the check from the Actions tab with workflow_dispatch
+for the newest engine before the next midnight.
 
 ## How the layout works
 

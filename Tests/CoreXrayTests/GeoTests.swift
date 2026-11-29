@@ -1,9 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Downloader logic against an in-process HTTP stub: no packets, no
-// multi-megabyte fixtures. Mirrors the failure modes that matter (bad
-// status, overwrite, progress plumbing).
+// Downloader tests over an in-process HTTP stub: no packets, no fixtures.
 
 final class GeoTests: XCTestCase {
     private var tempDir: URL!
@@ -21,9 +19,7 @@ final class GeoTests: XCTestCase {
         super.tearDown()
     }
 
-    /// A downloader whose transport is the stub. Both databases serve valid
-    /// protobuf framing unless a status says otherwise. Bodies are padded
-    /// past the "stale" marker the replacement test writes.
+    /// Stubbed downloader serving valid protobuf framing for both databases.
     private func stubbedDownloader(ipStatus: Int = 200, siteStatus: Int = 200) -> XrayGeoDownloader {
         let framing = Data([0x0A, 0x02, 0x00, 0x00]) + Data(repeating: 0, count: 64)
         HTTPStub.replies = [
@@ -73,8 +69,7 @@ final class GeoTests: XCTestCase {
             last = fraction
             count += 1
         }
-        // Progress callbacks ride the main actor; the test may finish first
-        // on some runners, so only assert when any arrived.
+        // Progress rides the main actor; assert only when callbacks arrived.
         if count > 0 {
             XCTAssertGreaterThanOrEqual(last, 0)
             XCTAssertLessThanOrEqual(last, 1.0)
@@ -86,8 +81,8 @@ final class GeoTests: XCTestCase {
             try await stubbedDownloader(ipStatus: 404).download(into: tempDir)
             XCTFail("expected a download error")
         } catch {
-            // Any thrown error proves the failure surfaced instead of a
-            // half-written directory.
+            // Any throw proves the failure surfaced instead of a half-written
+            // directory.
         }
     }
 
@@ -105,9 +100,8 @@ final class GeoTests: XCTestCase {
     {"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
     """
 
-    /// Builds a routing configuration referencing `geosite:category-ir`,
-    /// with `xray.location.asset` pointed at a temp directory holding an
-    /// optional database file. The environment variable is restored after.
+    /// Routing config referencing `geosite:category-ir`, with the asset path
+    /// pointed at a temp directory. Restores the environment after.
     private func buildGeoRouted(
         options: XraySessionOptions,
         databaseBytes: Data? = nil
@@ -140,8 +134,7 @@ final class GeoTests: XCTestCase {
     }
 
     func testGateAcceptsReadableDatabase() throws {
-        // Both Xray databases begin with protobuf field 1, wiretype 2 — a
-        // message whose first repeated entry follows.
+        // Both databases start with protobuf field 1, wiretype 2.
         let framing = Data([0x0A, 0x02, 0x00, 0x00])
         _ = try buildGeoRouted(options: .init(), databaseBytes: framing)
     }
@@ -161,7 +154,7 @@ final class GeoTests: XCTestCase {
     }
 
     func testPlainDomainRulesNeedNoDatabase() throws {
-        // Fill the directory with nothing at all: plain domains must build.
+        // Plain domains need no database.
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         setenv("xray.location.asset", tempDir.path, 1)
         defer { unsetenv("xray.location.asset") }
@@ -198,8 +191,7 @@ final class GeoTests: XCTestCase {
     }
 
     func testDocumentEnvAssetPathIsHonored() throws {
-        // Files unreachable through the process env still pass when the
-        // document itself ships the asset path.
+        // Document asset path passes even when the process env cannot see it.
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         try Data([0x0A, 0x02, 0x00, 0x00]).write(to: tempDir.appendingPathComponent("geosite.dat"))
         let session = XraySession()
@@ -211,8 +203,7 @@ final class GeoTests: XCTestCase {
     }
 
     func testInventoryLandsNextToTheDatabase() throws {
-        // An empty message is valid protobuf: zero entries, but the full
-        // engine path (spelling of geoType included) runs for real.
+        // Empty message is valid protobuf: the full engine path runs.
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         try Data().write(to: tempDir.appendingPathComponent("geosite.dat"))
         try Data().write(to: tempDir.appendingPathComponent("geoip.dat"))
@@ -226,7 +217,7 @@ final class GeoTests: XCTestCase {
 
     // MARK: - Executable-directory fallback
 
-    /// Saves both asset environment spellings so a test can clear them.
+    /// Saves both asset env spellings for later restore.
     private func savedAssetEnv() -> (String?, String?) {
         let dotted = getenv("xray.location.asset").map { String(cString: $0) }
         let underscore = getenv("XRAY_LOCATION_ASSET").map { String(cString: $0) }
@@ -283,8 +274,7 @@ final class GeoTests: XCTestCase {
             try Data(bytes).write(to: url)
             return XrayGeoAssets.verify(at: url.path)
         }
-        // Maximum varint: tag plus nine length bytes topping out at Int.max.
-        // The 1 + lengthBytes + length total overflows and must fail closed.
+        // Maximum varint: tag plus nine length bytes at Int.max.
         XCTAssertFalse(try verify([0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]))
         // Ten continuation bytes with no terminator: over-long varint.
         XCTAssertFalse(try verify([0x0A] + Array(repeating: 0xFF, count: 10)))

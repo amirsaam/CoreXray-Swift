@@ -1,9 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Supervision: flight recorder, uptime stamp, engine log tailing, stall
-// watchdog, provider preflight, one-call remote start, and the mockable
-// session protocol.
+// Supervision: recorder, uptime, log tailing, watchdog, preflight, remote start.
 
 final class SupervisionTests: XCTestCase {
     private var tempDir: URL!
@@ -58,8 +56,8 @@ final class SupervisionTests: XCTestCase {
     }
 
     func testRecentEngineLogsTailRecordedFiles() throws {
-        // Log paths are adopted at launch success, never at build: tailing
-        // follows the run that actually launched.
+        // Log paths adopt at launch success, so tailing follows the run that
+        // launched.
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let access = tempDir.appendingPathComponent("access.log")
         try (1 ... 10).map { "line \($0)\n" }.joined().write(to: access, atomically: true, encoding: .utf8)
@@ -285,11 +283,9 @@ final class SupervisionTests: XCTestCase {
     // MARK: - M7: the bridge protocol tripwire
 
     func testBridgeProtocolVersionStillAccepted() throws {
-        // Every bridge call sends apiVersion 3. If upstream ever requires
-        // a newer envelope, this live round-trip — not just the constant
-        // below — fails and forces a conscious update of
-        // `EngineTransport.protocolVersion` before any release is cut
-        // (the nightly workflow only tags after this suite passes).
+        // Every bridge call sends apiVersion 3. If upstream requires a newer
+        // envelope, this live round trip fails and forces a conscious update
+        // of `EngineTransport.protocolVersion` before release.
         XCTAssertEqual(EngineTransport.protocolVersion, 3)
         XCTAssertFalse(try Xray.shared.version().isEmpty)
     }

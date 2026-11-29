@@ -1,8 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Client-side guards for the engine's ping contract: at most five targets,
-// positive timeout, absolute HTTP(S) URL, engine stopped, optional tag.
+// Client-side ping guards: target count, timeout, URL, stopped engine, tag.
 
 final class PingTests: XCTestCase {
     private func invalidInput(_ expression: @autoclosure () throws -> [XrayPingResult]) {
@@ -43,8 +42,7 @@ final class PingTests: XCTestCase {
     func testNilOutboundTagEncodesAsNull() throws {
         let data = try JSONEncoder().encode(XrayPingTarget(config: #"{"outbounds":[]}"#))
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: data)
-        // A nil tag is omitted from the wire, which the engine reads as
-        // empty and auto-selects from.
+        // Nil tag encodes as missing, which the engine auto-selects from.
         XCTAssertNil(value["outboundTag"])
         XCTAssertEqual(value["xrayJson"], .string(#"{"outbounds":[]}"#))
     }
@@ -61,7 +59,7 @@ final class PingTests: XCTestCase {
     func testLinkListWithoutLinksThrows() throws {
         let list = try JSONDecoder().decode(Xray.LinkList.self, from: Data(#"{"links":"vless://x"}"#.utf8))
         XCTAssertEqual(list.links, "vless://x")
-        // A missing list is a broken answer, not an empty feed.
+        // Missing list is a broken answer, not an empty feed.
         XCTAssertThrowsError(try JSONDecoder().decode(Xray.LinkList.self, from: Data("{}".utf8)))
     }
 }

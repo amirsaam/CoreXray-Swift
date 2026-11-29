@@ -1,7 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// The one-call path: a whole working document from intent, verified live.
+// One-call path from intent to working document.
 
 final class AssemblyTests: XCTestCase {
     private let link = "vless://12345678-abcd-abcd-abcd-123456789abc@example.com:443?type=tcp&security=tls&encryption=none&sni=example.com#Bridge"
@@ -30,9 +30,8 @@ final class AssemblyTests: XCTestCase {
         ).assemble()
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
 
-        // The converted proxy keeps its tag; destinations resolve to it, and
-        // the "final" arrives as a trailing match-all rule (no "final" key —
-        // the engine would ignore it).
+        // Converted proxy keeps its tag; `final` arrives as a trailing
+        // match-all rule with no `final` key.
         XCTAssertEqual(value["outbounds"]?[0]?["tag"], .string("Bridge"))
         XCTAssertNil(value["routing"]?["final"])
         XCTAssertEqual(value["routing"]?["rules"]?.arrayValue?.last?["outboundTag"], .string("Bridge"))
@@ -41,10 +40,8 @@ final class AssemblyTests: XCTestCase {
         XCTAssertEqual(value["outbounds"]?.arrayValue?.first(where: { $0["tag"] == .string("block") })?["protocol"], .string("blackhole"))
         XCTAssertEqual(value["outbounds"]?.arrayValue?.first(where: { $0["tag"] == .string("dns-out") })?["protocol"], .string("dns"))
         XCTAssertEqual(value["routing"]?["rules"]?[0]?["outboundTag"], .string("dns-out"))
-        // Entries arrive with tags the rules reference. This assembly sets
-        // no sniffing, so default-nil entries carry none either: sniffing
-        // is the assembly's to give (see the sniffing-inheritance test),
-        // not the entries' to assume.
+        // Entries carry referenced tags and no sniffing when the assembly
+        // sets none.
         XCTAssertEqual(value["inbounds"]?[0]?["tag"], .string("socks-in"))
         XCTAssertNil(value["inbounds"]?[0]?["sniffing"])
         XCTAssertEqual(value["inbounds"]?[1]?["tag"], .string("dns-in"))
@@ -160,9 +157,8 @@ final class AssemblyTests: XCTestCase {
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
         XCTAssertEqual(value["inbounds"]?[0]?["tag"], .string("tunIn"))
         XCTAssertEqual(value["inbounds"]?[0]?["protocol"], .string("tun"))
-        // No descriptor in tests: the document carries an explicitly empty
-        // fd (which the engine reads like a missing one), and the engine
-        // still resolves the tun inbound (validate builds the full instance).
+        // No descriptor: the document carries an empty fd; validate still
+        // resolves the tun inbound.
         XCTAssertEqual(value["env"], .object(["xray.tun.fd": .string("")]))
         try config.validate()
     }
@@ -187,7 +183,7 @@ final class AssemblyTests: XCTestCase {
             )
         ).assemble()
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        // The provided outbound survives with its tag; destinations resolve.
+        // Provided outbound keeps its tag; destinations resolve.
         XCTAssertEqual(value["outbounds"]?[0]?["tag"], .string("proxy0"))
         XCTAssertNil(value["routing"]?["final"])
         XCTAssertEqual(value["routing"]?["rules"]?.arrayValue?.last?["outboundTag"], .string("proxy0"))
@@ -240,8 +236,8 @@ final class AssemblyTests: XCTestCase {
         XCTAssertEqual(value["observatory"]?["probeURL"], .string("https://example.com/generate_204"))
         XCTAssertEqual(value["observatory"]?["probeInterval"], .string("30s"))
         XCTAssertEqual(value["observatory"]?["enableConcurrency"], .bool(true))
-        // XrayObservatory results surface through the XrayMetrics endpoint, so the
-        // assembly keeps the two sections consistent for you.
+        // Observatory results surface through metrics; both sections stay
+        // consistent.
         XCTAssertNotNil(value["metrics"])
         try config.validate()
         try session.start(config)

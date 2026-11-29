@@ -1,13 +1,9 @@
 import Foundation
 
-// Device-wide capture through the engine TUN inbound. It uses the documented
-// shape the published Xray clients run, not a pump around a SOCKS port.
-// The engine reads packets off a TUN interface: on macOS it creates the
-// interface itself from `name`, while on iOS/Android the interface belongs
-// to the app or its NetworkExtension, so the provider passes its file
-// descriptor through `fileDescriptor` (written into the document's `env`
-// as `xray.tun.fd`, the variable Xray-core reads). There is no port and no
-// auth on a TUN entry: traffic arrives as packets, not connections.
+// Device-wide capture through the engine TUN inbound. On macOS the engine
+// creates the interface from `name`; on iOS/Android the provider passes its
+// descriptor via `fileDescriptor`, written to `env` as `xray.tun.fd`.
+// No port and no auth: traffic arrives as packets, not connections.
 
 public struct XrayTunEntry: Sendable {
     /// Inbound tag routing rules match on. Defaults to "tunIn".
@@ -19,43 +15,37 @@ public struct XrayTunEntry: Sendable {
     public var listen: String
 
     /// Interface name the engine creates (e.g. "utun10"). Nil leaves the
-    /// engine's default. Only used when the engine creates the interface
-    /// itself (macOS); ignored when a descriptor is passed in.
+    /// default. Used only when the engine creates the interface (macOS);
+    /// ignored when a descriptor is passed in.
     public var name: String?
 
     /// Interface MTU. Defaults to 1500.
     public var mtu: Int
 
-    /// Address prefixes assigned to the interface, e.g.
-    /// ["198.18.0.1/15", "fc00::1/64"]. On macOS only IPv4 takes effect.
-    /// Nil leaves interface addressing to the platform.
+    /// Address prefixes assigned to the interface. On macOS only IPv4 takes
+    /// effect. Nil leaves addressing to the platform.
     public var gateway: [String]?
 
     /// Policy level for connections through this entry. Nil means 0.
     public var userLevel: Int?
 
-    /// XrayDestination prefixes the engine adds to the system routing table
-    /// itself, e.g. ["0.0.0.0/0", "::/0"]. Nil means you route manually.
+    /// Prefixes the engine adds to the system routing table. Nil means you
+    /// route manually.
     public var autoSystemRoutingTable: [String]?
 
-    /// XrayDNS servers the engine puts on the interface. The one engine
-    /// TUN field that matters on Apple platforms (the Windows-only
-    /// leak/XrayDNS helpers and the cosmetic `desc` are deliberately not
-    /// exposed). Nil leaves interface XrayDNS alone.
+    /// XrayDNS servers the engine puts on the interface. Nil leaves interface
+    /// XrayDNS alone.
     public var dns: [String]?
 
-    /// Physical interface Xray's own traffic binds to, so it never loops
-    /// back into the tunnel. "auto" lets the engine choose. Nil means
-    /// the engine decides. It includes its own rule that a system
-    /// routing table without an explicit interface implies "auto",
-    /// which the wire object makes explicit so the document shows what
-    /// the engine will do.
+    /// Physical interface Xray traffic binds to, so it never loops into the
+    /// tunnel. "auto" lets the engine choose. Nil means the engine decides.
+    /// A routing table without an explicit interface implies "auto", which
+    /// the wire object makes explicit.
     public var autoOutboundsInterface: String?
 
-    /// The TUN file descriptor from the app or NetworkExtension that owns
-    /// the interface (iOS/Android). Written into the document's `env` as
-    /// `xray.tun.fd`. Nil means the engine creates the interface itself
-    /// (the macOS path). No descriptor is needed.
+    /// TUN file descriptor from the owning app or NetworkExtension
+    /// (iOS/Android). Written to `env` as `xray.tun.fd`. Nil means the
+    /// engine creates the interface itself (macOS).
     public var fileDescriptor: Int32?
 
     /// Carried verbatim; nil (the default) leaves the entry without
@@ -129,14 +119,9 @@ public struct XrayTunEntry: Sendable {
         return entry
     }
 
-    /// Merges this entry's descriptor into the document's `env` as
-    /// `xray.tun.fd`. A key already there wins and is never
-    /// overwritten: the document is the caller's explicit statement,
-    /// and an entry stomping a persisted descriptor would be the
-    /// opposite of the merge rule every other stage follows. Without a
-    /// descriptor nothing is written here; the `ensureEnvFD` backstop
-    /// below fills the explicitly empty value for descriptor-less tun
-    /// documents instead.
+    /// Merges this entry descriptor into `env` as `xray.tun.fd`. An existing
+    /// key wins and is never overwritten. Writes nothing without a
+    /// descriptor; `ensureEnvFD` backstops descriptor-less documents.
     func applyEnvironment(to config: inout XrayJSONObject) {
         guard let fileDescriptor else { return }
         var env = config["env"]?.objectValue ?? [:]
@@ -146,9 +131,8 @@ public struct XrayTunEntry: Sendable {
         config["env"] = .object(env)
     }
 
-    /// Whether a document needs the fd backstop: a `tun` inbound exists
-    /// but no descriptor is named in `env`. Non-string values count as
-    /// named (preflight already flags them as a construction bug).
+    /// True when a `tun` inbound exists but no descriptor is named in `env`.
+    /// Non-string values count as named.
     static func missingEnvFD(in config: XrayJSONObject) -> Bool {
         guard case .array(let inbounds) = config["inbounds"],
               inbounds.contains(where: { $0.objectValue?["protocol"]?.stringValue == "tun" })
@@ -157,17 +141,10 @@ public struct XrayTunEntry: Sendable {
         return env["xray.tun.fd"] == nil
     }
 
-    /// Backstop for every tun document, built or hand-written: when a
-    /// `tun` inbound exists but no descriptor is named, writes an
-    /// explicitly empty `xray.tun.fd`. The engine applies document `env`
-    /// through its own runtime (refreshing the cached copy), so the
-    /// empty value overwrites a descriptor an earlier TUN session left
-    /// behind. The Go runtime never sees process-side changes made after
-    /// startup, so the launch-time `unsetenv` below cannot clear that
-    /// copy on its own; only document `env` reaches it. Empty counts as
-    /// missing everywhere else (preflight, the stale check), so a
-    /// descriptor-less document behaves exactly as before, minus the
-    /// stale fd.
+    /// Backstop for tun documents with no named descriptor: writes an
+    /// explicitly empty `xray.tun.fd` so the engine clears a descriptor a
+    /// previous TUN session left in its cached copy. Empty still counts as
+    /// missing elsewhere.
     static func ensureEnvFD(in config: inout XrayJSONObject) {
         guard missingEnvFD(in: config) else { return }
         var env = config["env"]?.objectValue ?? [:]
@@ -182,14 +159,9 @@ public struct XrayTunEntry: Sendable {
     }
 }
 
-// Value factory for the TUN entry. A negative file descriptor, a
-// non-positive MTU, or an explicitly empty interface name is rejected
-// here instead of failing obscurely inside the engine. The check runs
-// at construction: the returned value stays mutable, so a descriptor
-// changed afterwards is on the caller. Stderr and fd 0
-// are the caller's responsibility to avoid: fd 0 is standard input, and
-// a TUN entry inheriting it would hand the packet reader a pipe that is
-// not a tunnel.
+// Value factory for the TUN entry. Rejects a negative descriptor, a
+// non-positive MTU, or an empty interface name at construction. Returned
+// values stay mutable; re-check a changed descriptor before launch.
 extension Xray {
     public func tun(
         tag: String = "tunIn",
@@ -224,20 +196,11 @@ extension Xray {
 
 // The provider's utun descriptor, read off the packet flow.
 extension Xray {
-    /// Reads the file descriptor of the utun interface backing a packet
-    /// tunnel provider's flow, for handing to `tun(fileDescriptor:)`. The
-    /// flow object hides it, so this walks the same key path the community
-    /// has used for years. It is verified per iOS release, never assumed. Each
-    /// hop is capability-checked first, so a renamed key throws
-    /// `.invalidInput` instead of tripping an Objective-C exception.
-    /// There is no public API for this value. NetworkExtension
-    /// does not expose the descriptor. Private key-value access is
-    /// the only route, and a future OS or review pass can reject
-    /// it: keep the call isolated here and re-verify every release. The
-    /// public-API alternative (scanning fds 0…1024 with
-    /// `getsockopt(..., UTUN_OPT_IFNAME)`) was deliberately not chosen:
-    /// it fires a thousand syscalls per launch and races with concurrent
-    /// fd churn elsewhere in the process. One guarded read is steadier.
+    /// Reads the utun file descriptor backing a packet tunnel provider
+    /// flow, for handing to `tun(fileDescriptor:)`. Each hop is
+    /// capability-checked, so a renamed key throws `.invalidInput` instead
+    /// of tripping an Objective-C exception. No public API exposes this
+    /// value; re-verify every iOS release.
     public func providerFileDescriptor(from packetFlow: NSObject) throws -> Int32 {
         guard packetFlow.responds(to: NSSelectorFromString("socket")),
               let socket = packetFlow.value(forKey: "socket") as? NSObject,

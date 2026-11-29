@@ -7,8 +7,7 @@ final class DNSTests: XCTestCase {
     func testDNSWireMixedServers() throws {
         let session = XraySession()
         let config = try session.build(.json(minimalJSON), options: .init(
-            // Wire-shape test: the geo references are spellings under test,
-            // not files that need to exist.
+            // Geo spellings under test, not files that must exist.
             geoCheck: false,
             dns: XrayDNS(
                 hosts: ["geosite:malware": "127.0.0.1", "dns.google": "8.8.8.8"],

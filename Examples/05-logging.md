@@ -1,8 +1,7 @@
 # 05. Logging: writing the log and reading it back
 
-Two independent streams exist. Your sink gets every line live. The
-engine's log files persist for later tailing. Set up both. They answer
-different questions.
+Two independent streams exist. The sink receives every line live. The
+engine log files persist for tailing. Set up both.
 
 ## Step 1. The live sink
 
@@ -15,7 +14,7 @@ let session = engine.newSession { line in
 }
 ```
 
-For a file-backed sink, append under your own serial queue. Never block
+For a file-backed sink, append under a serial queue. Never block
 the caller:
 
 ```swift
@@ -27,8 +26,8 @@ let session = engine.newSession { line in
 
 ## Step 2. The engine's log files
 
-The sink is live-only. Persistence is the `log` section's job. Point it
-at files in the assembly (or `options`) and the engine writes there:
+The sink is live-only. Persistence is the `log` section job. Point it
+at files in the assembly (or `options`); the engine writes there:
 
 ```swift
 var a = engine.assembler(.shareLinks(feed))
@@ -42,7 +41,7 @@ a.log = engine.log(
 
 Levels set engine verbosity, not routing. `.none` writes nothing.
 `.error` writes only failures. Access logs grow fast. Ship `.warning` plus
-the error file by default, and escalate per session when a user reports
+the error file by default; escalate per session when a user reports
 a drop.
 
 ## Step 3. Reading back
@@ -61,13 +60,12 @@ let access = try session.recentEngineLogs(.access, lines: 50)
 
 Behaviors to know:
 
-- `stop()` does NOT clear the recorded paths. The tail survives for the
-  post-mortem screen. The next `start` overwrites them with its own
-  document's paths.
+- `stop()` does NOT clear the recorded paths. The tail survives.
+  The next `start` overwrites them with its own document paths.
 - Every launch path records: assembly, raw JSON (parsed best-effort for
   the log section), remote subscription. No path is silently skipped.
-- Tails are capped (256 KiB from the end) so a gigabyte access log
-  cannot blow up the reader.
+- Tails are capped (256 KiB from the end), so a gigabyte access log
+  cannot exhaust the reader.
 
 ## Step 4. The disconnect report
 
@@ -80,6 +78,5 @@ func disconnectReport() -> String {
 }
 ```
 
-Attach this to the feedback email or crash report. It usually
-distinguishes server-dead, network-dead, and app-killed without asking
-the user anything.
+Attach this to the feedback email or crash report. It distinguishes
+server-dead, network-dead, and app-killed without user input.

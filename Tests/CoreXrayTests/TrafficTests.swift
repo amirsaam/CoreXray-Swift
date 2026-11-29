@@ -2,11 +2,10 @@ import Darwin
 import XCTest
 @testable import CoreXray
 
-// XrayMetrics-over-HTTP: the assembly writes the metrics/stats/policy sections,
-// the monitor parses /debug/vars, deltas turn snapshots into speed.
+// Metrics over HTTP: sections, parsing, deltas, bind checks.
 
-// Sendable stall-fire counter for watchdog tests: the onStall closure is
-// @Sendable, so it cannot mutate a captured var directly.
+// Stall counter for watchdog tests: the onStall closure is Sendable and
+// cannot capture a var directly.
 private final class StallCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
@@ -109,10 +108,8 @@ final class TrafficTests: XCTestCase {
     }
 
     func testObservatorySectionParsesWithEngineSpelling() throws {
-        // Field names come straight off the engine's protobuf JSON tags
-        // (metrics.go marshals OutboundStatus with encoding/json): alive,
-        // delay, last_error_reason, last_seen_time, last_try_time, all
-        // omitempty — so a dead outbound omits alive and delay entirely.
+        // Field names follow the engine protobuf JSON tags; dead outbounds
+        // omit `alive` and `delay`.
         let body = #"""
         {
           "handler": "v2ray.com.core.app.metrics.handler",
@@ -319,9 +316,8 @@ final class TrafficTests: XCTestCase {
 
     // MARK: - Watchdog lifetime (CX-07)
 
-    // A listener that completes the TCP handshake and then never answers,
-    // so an HTTP read hangs until timeout or cancellation. No accept loop:
-    // the backlog holds the connection while the test cancels the read.
+    // Listener completing the handshake then hanging, so reads block until
+    // timeout or cancellation. No accept loop; the backlog holds connections.
     private func silentListener(on port: Int) -> Int32 {
         let descriptor = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         XCTAssertGreaterThanOrEqual(descriptor, 0)
@@ -401,8 +397,7 @@ final class TrafficTests: XCTestCase {
             _ = try await attempt.value
             XCTFail("expected CancellationError")
         } catch is CancellationError {
-            // Cancelled mid-read: URLSession reports URLError(.cancelled)
-            // and snapshot must surface CancellationError, not bridgeFailed.
+            // Maps URLError(.cancelled) to CancellationError, not bridge failure.
         } catch {
             XCTFail("expected CancellationError, got \(error)")
         }
@@ -432,7 +427,7 @@ final class TrafficTests: XCTestCase {
             inbound: ["socks": XrayTrafficCounter(up: 700, down: 900)],
             outbound: ["proxy": XrayTrafficCounter(up: 1_500, down: 3_000)]
         ))
-        // Inbound movement (200/400) is ignored: only outbound deltas count.
+        // Inbound movement is ignored; only outbound deltas count.
         XCTAssertEqual(usage.usedUp, 500)
         XCTAssertEqual(usage.usedDown, 1_000)
         XCTAssertEqual(usage.usedTotal, 1_500)
@@ -442,6 +437,7 @@ final class TrafficTests: XCTestCase {
         let usage = XrayDataUsage()
         usage.advance(usageSnapshot(up: 9_000, down: 9_000))
         usage.advance(usageSnapshot(up: 10, down: 20))
+        // Restart reads as fresh traffic, never negative.
         XCTAssertEqual(usage.usedUp, 10, "restart reads as fresh traffic, never negative")
         XCTAssertEqual(usage.usedDown, 20)
     }
@@ -454,7 +450,7 @@ final class TrafficTests: XCTestCase {
         XCTAssertEqual(usage.usedUp, 0)
         XCTAssertEqual(usage.usedDown, 0)
         XCTAssertEqual(usage.usedTotal, 0)
-        // Baseline is gone too: the next snapshot starts over.
+        // Baseline is gone too; the next snapshot starts over.
         usage.advance(usageSnapshot(up: 100, down: 100))
         XCTAssertEqual(usage.usedUp, 0)
     }

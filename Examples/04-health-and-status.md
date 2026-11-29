@@ -1,7 +1,6 @@
 # 04. Checking core status: running, version, health, forensics
 
-Four questions, four calls. Each call costs a different amount. Use the
-cheapest one that answers what you asked.
+Each call costs a different amount. Use the cheapest one that answers the question.
 
 ## `isRunning()`. Is anything up?
 
@@ -36,7 +35,7 @@ Timer.publish(every: 5, on: .main, in: .common).autoconnect().sink { _ in
 ```
 
 `isRunning` reports state. `health` proves liveness. Drive the status dot
-from `health`. The button label can use `isRunning`.
+from `health`; the button label can use `isRunning`.
 
 ## `connectedSince`. How long has this instance been up?
 
@@ -61,8 +60,8 @@ session.recentLogs()
 try session.recentEngineLogs(.error, lines: 100)
 ```
 
-After an unexpected drop, `connectedSince == nil` plus the error tail make
-up the "why did it disconnect" screen. Full logging setup is in
+After an unexpected drop, `connectedSince == nil` plus the error tail form
+the disconnect report. Full logging setup is in
 `05-logging.md`.
 
 ## Preflight. Will this config survive the provider?
@@ -76,6 +75,5 @@ guard issues.isEmpty else { showProblems(issues); return }
 try session.preflightForProvider(.json(config.json), options: opts)
 ```
 
-Run before every provider launch (07). The two provider killers are
-a missing descriptor and a non-loopback listen. They come back as checklist
-items instead of crashes.
+Run before every provider launch (07). A missing descriptor and a
+non-loopback listen return as checklist items instead of crashes.

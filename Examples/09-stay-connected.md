@@ -1,9 +1,8 @@
 # 09. Staying connected: watchdog, rebuild, preflight
 
-Connections die. Servers go down, networks change, and the OS reclaims
-the provider. The package detects drops with the watchdog, and your app
-rebuilds with preflight plus start. This file describes the loop. 07
-wires it into the provider.
+Servers go down, networks change, and the OS reclaims the
+provider. The package detects drops with the watchdog; the app
+rebuilds with preflight plus start. 07 wires this loop into the provider.
 
 ## Step 1. Detect: the watchdog
 
@@ -21,10 +20,10 @@ watchdog?.start()
 ```
 
 The watchdog latches: one fire per stall episode, reset by any movement.
-Failed snapshots count as stalls, so a dead metrics endpoint fires too.
+Failed snapshots count as stalls, so a dead metrics endpoint fires.
 An idle tunnel reads as stalled. Start after first traffic or be generous
 with the window. Call `watchdog?.stop()` in teardown. A dropped instance
-stands down on its own, but explicit teardown reads better.
+stands down on its own.
 
 ## Step 2. Confirm: health, not hope
 
@@ -54,9 +53,9 @@ func rebuild() async {
     }
 ```
 
-`start` replaces the old instance, so no explicit stop of the corpse is
-needed. `connectedSince` re-stamps and counters reset. Pair them in the
-UI so "12 MB in 4 min" never mixes two lifetimes.
+`start` replaces the old instance, so no explicit stop is needed.
+`connectedSince` re-stamps and counters reset. Pair them in the UI;
+never mix two lifetimes.
 
 ## Step 4. Harden the path: preflight every launch
 
@@ -71,7 +70,7 @@ guard issues.isEmpty else {
 ```
 
 Preflight is cheap and launch-free. Run it wherever a failed launch
-would cost the user their connection.
+would cost the connection.
 
 ## The loop, in one place
 
@@ -83,7 +82,7 @@ launch → watchdog.start → stall fires → health? → alive: ignore
 stop → watchdog.stop → session.stop → forensics kept (05)
 ```
 
-What this does NOT do: switch networks for you (re-resolve on path
+What this does not do: switch networks (re-resolve on path
 change and rebuild), pick servers (06 ranking feeds `lastConfig`), or
-persist anything (your container holds the plan, 07). Detection and
-replacement are the package's. Policy is yours.
+persist anything (the container holds the plan, 07). Detection and
+replacement are the package. Policy is yours.

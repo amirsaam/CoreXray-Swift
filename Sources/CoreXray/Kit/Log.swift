@@ -1,8 +1,6 @@
 import Foundation
 
-// The log section: level plus where access and error output go. Written
-// verbatim; replaces any log section already in the document.
-
+// Log section: level plus access and error output paths.
 public enum XrayLogLevel: String, Sendable {
     case debug
     case info
@@ -11,17 +9,16 @@ public enum XrayLogLevel: String, Sendable {
     case none
 }
 
-/// A `log` section, written verbatim.
+/// A `log` section, written verbatim. Replaces any log section in the
+/// document.
 ///
 /// ```swift
 /// Xray.shared.log(level: .warning, dnsLog: true)
 /// ```
 ///
-/// Log paths are the session's forensics: point them at files and
-/// `recentEngineLogs(kind:lines:)` tails them in place. The engine
-/// appends without rotating. In a long-lived provider, point the paths
-/// at the shared container and rotate them from the app side (size-cap
-/// and rename on launch), or the files grow without bound.
+/// Log paths are the session forensics: the engine appends without rotating.
+/// Point them at files and read them with `recentEngineLogs(kind:lines:)`.
+/// In a long-lived provider, size-cap and rotate from the app side.
 public struct XrayLog: Sendable {
 
     public var level: XrayLogLevel?

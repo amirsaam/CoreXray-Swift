@@ -1,9 +1,7 @@
 import Foundation
 
-// In-process HTTP stub: a session built by `HTTPStub.session()` routes every
-// request through here, so downloader and feed tests run with no packets.
-// Only URLs with a registered reply are intercepted; anything else fails
-// closed instead of touching the wire.
+// In-process HTTP stub: stubbed URLs are intercepted; anything else fails
+// closed without touching the wire.
 final class HTTPStub: URLProtocol {
     struct Reply {
         var status: Int
@@ -13,7 +11,7 @@ final class HTTPStub: URLProtocol {
 
     static var replies: [URL: Reply] = [:]
 
-    /// Loopback URLs are ATS-exempt and never dialed — the stub intercepts first.
+    /// Loopback URLs are ATS-exempt; the stub intercepts before dialing.
     static var stubIP: URL { URL(string: "http://127.0.0.1/geoip.dat")! }
     static var stubSite: URL { URL(string: "http://127.0.0.1/geosite.dat")! }
     static var stubFeed: URL { URL(string: "http://127.0.0.1/feed.txt")! }

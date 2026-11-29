@@ -7,22 +7,19 @@ public enum XrayError: Swift.Error, LocalizedError, Sendable {
     /// The engine answered with success=false; the message is its complaint.
     case engineFailed(String)
 
-    /// The bridge itself failed: undecodable envelope, unserializable
-    /// document, unreadable file, or a transport step (download, metrics
-    /// poll) that never produced an engine answer.
+    /// Bridge failure: undecodable envelope, unserializable document,
+    /// unreadable file, or a transport step that produced no answer.
     case bridgeFailed(String)
 
-    /// The input was unusable before it ever reached the engine: not JSON,
-    /// not an object, unknown shape.
+    /// Unusable input: not JSON, not an object, unknown shape.
     case invalidInput(String)
 
-    /// The operation ran past its time budget: a start that never came
-    /// up, a health check against a wedged bridge.
+    /// Ran past its time budget: a start that never came up, a health check
+    /// against a wedged bridge.
     case timedOut(String)
 
-    /// A geo database a configuration depends on (`geosite:` / `geoip:`
-    /// references) is not readable where the engine will
-    /// look for it. The message names every file that was searched.
+    /// A referenced `geosite:`/`geoip:` database is not readable where the
+    /// engine looks. The message names every searched file.
     case geoAssets(String)
 
     public var errorDescription: String? {
@@ -36,10 +33,7 @@ public enum XrayError: Swift.Error, LocalizedError, Sendable {
         }
     }
 
-    /// What to do about it, in one line. The message says what happened;
-    /// this says where to look next. When the failure names
-    /// a step (fetch, metrics, log tail, envelope), which means the step
-    /// broke, not the operation around it.
+    /// Next step for each failure.
     public var recoveryHint: String? {
         switch self {
         case .engineFailed:

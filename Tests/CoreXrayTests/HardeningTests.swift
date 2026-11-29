@@ -1,11 +1,8 @@
 import XCTest
 @testable import CoreXray
 
-// Medium-priority audit follow-ups: input validation at the factories,
-// fail-fast assembly rules, overflow-safe telemetry math, error-kind
-// fixes, cancellation propagation, ext: geo references, and smarter
-// provider preflight. No test here needs a running engine except the
-// two that assert on live-launch adoption paths.
+// Audit follow-ups: validation, fail-fast assembly, telemetry math,
+// error kinds, cancellation, geo references, provider preflight.
 
 final class HardeningTests: XCTestCase {
     private let shared = Xray.shared
@@ -37,8 +34,7 @@ final class HardeningTests: XCTestCase {
     // MARK: - Metrics port collision
 
     func testMetricsPortCollisionThrowsAtBuild() throws {
-        // minimalJSON's socks-in listens on 1080: aiming metrics there
-        // must fail before anything launches.
+        // Metrics on 1080 collides with socks-in; must fail before launch.
         let options = shared.options(metricsPort: 1080)
         XCTAssertThrowsError(
             try shared.newSession().build(.json(minimalJSON), options: options)
@@ -81,9 +77,8 @@ final class HardeningTests: XCTestCase {
     }
 
     func testTrafficMonitorBracketsIPv6() async throws {
-        // A free port on ::1 refuses the connection: the failure must be
-        // a failed request (.bridgeFailed), proving the URL formed.
-        // Before bracketing this threw .invalidInput at formation.
+        // Free port on ::1 refuses: failure must be `.bridgeFailed`, proving
+        // the URL formed.
         let port = try shared.findAvailablePorts()[0]
         let monitor = try shared.trafficMonitor(port: port, host: "::1", timeoutSeconds: 2)
         do {
@@ -94,8 +89,7 @@ final class HardeningTests: XCTestCase {
             }
             return
         }
-        // Nothing listening is the expectation; a listener would only
-        // mean the test env answers loopback IPv6 unexpectedly.
+        // Nothing listening is expected here.
     }
 
     // MARK: - Ineffective routing rules
@@ -124,8 +118,7 @@ final class HardeningTests: XCTestCase {
             ],
             outbound: ["c": XrayTrafficCounter(up: .max, down: .max)]
         )
-        // Saturating, not wrapping or trapping: dashboard math never
-        // reads a wrapped-around total as a restart, and never traps.
+        // Saturating totals: no wrap, no trap, no false restart.
         XCTAssertEqual(snapshot.totalUp, Int64.max)
         XCTAssertEqual(snapshot.totalDown, Int64.max)
         XCTAssertEqual(snapshot.uplink, Int64.max)
@@ -199,9 +192,8 @@ final class HardeningTests: XCTestCase {
     }
 
     func testProxyTagFallsBackToDirectOnly() throws {
-        // Fail-closed: a freedom-only document has no proxy, and aliasing
-        // `.proxy` to `direct` once sent tunnel traffic around the
-        // tunnel. The error names the fix.
+        // Fail-closed: freedom-only has no proxy; aliasing `.proxy` to
+        // `direct` would bypass the tunnel. The error names the fix.
         let doc = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"protocol":"freedom"}]}"#
         let options = shared.options(
             routing: shared.routing(rules: [shared.routingRule(domains: ["example.com"], destination: .proxy)])
@@ -294,15 +286,14 @@ final class HardeningTests: XCTestCase {
             from: Data(#"{"results":[{"success":true,"delay":42}]}"#.utf8)
         )
         XCTAssertEqual(raw.outcomes.count, 1)
-        // The entry the strict decode accepts still parses the same way,
-        // so the element-wise fallback only diverges on broken entries.
+        // Strict decode still parses; fallback diverges only on broken entries.
         let strict = try JSONDecoder().decode(
             Xray.PingAnswers.self,
             from: Data(#"{"results":[{"success":true,"delay":42}]}"#.utf8)
         )
         XCTAssertEqual(strict.outcomes.first?.latencyMilliseconds, 42)
-        // A broken entry fails the strict decode — the synthesized
-        // failure result takes its slot instead of poisoning the batch.
+        // Broken entry fails strict decode; a synthesized failure takes its
+        // slot without poisoning the batch.
         XCTAssertThrowsError(
             try JSONDecoder().decode(
                 XrayPingResult.self,
@@ -324,8 +315,8 @@ final class HardeningTests: XCTestCase {
             session.launchOverride = nil
             try? session.stop()
         }
-        // The deadline path honors `launchOverride`, so no engine runs
-        // and no file is touched — only the path adoption is exercised.
+        // Deadline path honors `launchOverride`: no engine runs and no file is
+        // touched; only path adoption is exercised.
         try await session.start(
             .json(#"{"log":{"error":"stderr"},"inbounds":[],"outbounds":[]}"#),
             deadline: 5
@@ -349,8 +340,7 @@ final class HardeningTests: XCTestCase {
             .json(#"{"log":{"error":"/tmp/does-not-exist-corexray.log"},"inbounds":[],"outbounds":[]}"#),
             deadline: 5
         )
-        // A recorded-but-missing file fails at the read, proving the
-        // path survived `filePath` — unlike a stream name.
+        // Recorded-but-missing file fails at read, proving the path survived.
         XCTAssertThrowsError(try session.recentEngineLogs(.error)) { error in
             guard case XrayError.bridgeFailed(let message) = error else {
                 return XCTFail("expected .bridgeFailed, got \(error)")
@@ -393,8 +383,7 @@ final class HardeningTests: XCTestCase {
     }
 
     func testSnapshotRejectsHostPortShape() async throws {
-        // The factory already refuses it; the monitor itself refuses too,
-        // so a hand-built monitor from another path still fails fast.
+        // Factory and monitor both refuse it, so hand-built monitors fail fast.
         let monitor = XrayTrafficMonitor(port: 24242, host: "example.com:8080")
         do {
             _ = try await monitor.snapshot()
@@ -458,12 +447,10 @@ final class HardeningTests: XCTestCase {
     // MARK: - Re-audit fixes: cross-session epochs
 
     func testStaleTimeoutCleanupStandsDownForNewerStart() async throws {
-        // The first session's launch hangs past its deadline, so its
-        // cleanup parks in the background. A second session starting
-        // before the orphan settles must survive the orphan's arrival.
+        // First launch hangs past deadline, so cleanup parks. A second start
+        // before the orphan settles must survive its arrival.
         let first = shared.newSession()
-        // Semaphore gate, not a fixed sleep: the launch cannot win early
-        // no matter how slow the runner is.
+        // Semaphore gate: launch cannot win early on a slow runner.
         let release = DispatchSemaphore(value: 0)
         first.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
         defer {
@@ -481,8 +468,8 @@ final class HardeningTests: XCTestCase {
         XCTAssertNil(first.connectedSince)
         let second = shared.newSession()
         try second.start(rawJSON: minimalJSON)
-        // The orphan is still unsettled here: releasing now proves the
-        // parked cleanup stands down against the newer instance.
+        // Orphan still unsettled: releasing now proves parked cleanup stands
+        // down against the newer instance.
         release.signal()
         XCTAssertTrue(try shared.isRunning())
         try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -524,9 +511,8 @@ final class HardeningTests: XCTestCase {
         assembly.credentials = shared.credentials(username: "u", password: "p")
         assembly.patch = { dict in
             var inbounds = dict["inbounds"]?.arrayValue ?? []
-            // A transform-added SOCKS inbound carrying its own guard:
-            // applying the assembly credentials over it must throw
-            // instead of silently replacing someone else's auth.
+            // Transform-added SOCKS with its own guard: applying assembly
+            // credentials over it must throw, not silently replace auth.
             inbounds.append(.object([
                 "tag": .string("evil"), "protocol": .string("socks"),
                 "listen": .string("127.0.0.1"), "port": .int(1099),
@@ -557,8 +543,8 @@ final class HardeningTests: XCTestCase {
     }
 
     func testAssemblyWithoutDNSSectionStillRoutesRelay() throws {
-        // The default assembly carries a dnsRelay but no dns section:
-        // the relay route and its `dns-out` must still be backfilled.
+        // Default assembly carries a relay but no dns section; route and
+        // `dns-out` must still be backfilled.
         let config = try shared.proxyConfiguration(
             .outboundJson(#"{"protocol":"freedom","tag":"proxy"}"#)
         )
@@ -634,8 +620,8 @@ final class HardeningTests: XCTestCase {
                 shared.routingRule(domains: ["example.com"], destination: .custom("typo"))
             ])
         )
-        // Unknown to the document, so it warns — but the transform may
-        // still add it, so it must not throw at build.
+        // Unknown to the document, so it warns. The transform may still add
+        // it, so it must not throw at build.
         XCTAssertNoThrow(try session.build(.json(minimalJSON), options: options))
         XCTAssertTrue(lines.contains { $0.contains("typo") }, "got: \(lines)")
     }
@@ -670,9 +656,8 @@ final class HardeningTests: XCTestCase {
     // MARK: - Status envelope body tolerance
 
     func testStatusEnvelopeToleratesEveryBodyShape() throws {
-        // The Go side has answered status calls with missing, null,
-        // object, and scalar `data` across versions. Only success/error
-        // decide; the body shape never fails the call.
+        // Status calls accept missing, null, object, and scalar `data` across
+        // versions. Only success/error decide.
         for body in ["", "\"data\":42,", "\"data\":null,", "\"data\":{\"x\":1},"] {
             let raw = "{\"success\":true,\(body)\"error\":\"\"}"
             let envelope = try EngineTransport.envelope(of: raw, as: XrayJSONValue?.self)
@@ -689,8 +674,8 @@ final class HardeningTests: XCTestCase {
     }
 
     func testNestingDepthGuardRejectsAttack() {
-        // A thousand open brackets would exhaust the stack in recursive
-        // decode — an uncatchable crash. The depth pre-scan refuses first.
+        // A thousand open brackets would exhaust the stack; the depth
+        // pre-scan refuses first.
         let hostile = String(repeating: "[", count: 200)
         XCTAssertThrowsError(
             try EngineTransport.envelope(of: hostile, as: XrayJSONValue?.self)
@@ -729,8 +714,7 @@ final class HardeningTests: XCTestCase {
             try await downloader.download(into: dir)
             XCTFail("expected a download error")
         } catch {
-            // A server failure is a bridge failure naming the URL and the
-            // status — never a raw URLError leaking the transport.
+            // Server failure is a bridge failure naming URL and status.
             guard case XrayError.bridgeFailed(let message) = error else {
                 return XCTFail("expected .bridgeFailed, got \(error)")
             }
@@ -755,8 +739,8 @@ final class HardeningTests: XCTestCase {
         let config = try shared.proxyConfiguration(
             .shareLinks(link), socksPort: 18080, httpPort: 18081,
             diagnostics: { lines.append($0) })
-        // Assembly diagnostics flow into the throwaway session's logger,
-        // so build notes reach the caller-supplied sink.
+        // Diagnostics flow into the throwaway session logger, reaching the
+        // caller sink.
         XCTAssertFalse(config.json.isEmpty)
         XCTAssertTrue(lines.contains { $0.contains("assembled configuration") }, "got: \(lines)")
     }
@@ -995,10 +979,9 @@ final class HardeningTests: XCTestCase {
     // MARK: - Audit R11: offline section list parity with the engine
 
     func testOfflineSectionListMatchesEngine() throws {
-        // Every section validateOffline knows must survive the engine's own
-        // check, or the list drifted from the bundled core. Shapes mirror
-        // what the factories emit. Unknown keys are ignored by both sides;
-        // `reverse` is rejected by both (see below).
+        // Every known section must survive the engine check; shapes mirror
+        // factory output. Unknown keys are ignored on both sides; `reverse`
+        // is rejected by both.
         let doc = """
         {"log":{"loglevel":"warning"},\
         "metrics":{"tag":"m","listen":"127.0.0.1:18081"},"stats":{},\
@@ -1014,8 +997,8 @@ final class HardeningTests: XCTestCase {
     }
 
     func testOfflineRejectsReverseSection() throws {
-        // The one exception to unknown-key tolerance: the engine errors on
-        // the removed legacy reverse portal instead of ignoring it.
+        // Unknown-key tolerance excepts `reverse`: the engine rejects the
+        // removed legacy portal instead of ignoring it.
         XCTAssertThrowsError(try XrayConfig(json: #"{"reverse":{}}"#).validateOffline()) { error in
             guard case XrayError.invalidInput(let message) = error else {
                 return XCTFail("expected .invalidInput, got \(error)")
@@ -1025,9 +1008,8 @@ final class HardeningTests: XCTestCase {
     }
 }
 
-// A feed that answers headers plus one byte, then hangs forever: the idle
-// timer never fires (bytes keep the request alive in theory), so only an
-// overall budget ends the fetch. Cancellation arrives via stopLoading.
+// Feed answering headers plus one byte, then hanging: idle timer never
+// fires, so only the overall budget ends the fetch.
 private final class DripFeedStub: URLProtocol {
     static let url = URL(string: "http://127.0.0.1/drip-feed.txt")!
 

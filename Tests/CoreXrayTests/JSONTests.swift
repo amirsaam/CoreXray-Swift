@@ -1,8 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// The typed JSON tree: literals, subscripts, dynamic members, and a Codable
-// round trip that preserves ints as ints.
+// Typed JSON tree: literals, subscripts, dynamic members, Codable round trip.
 
 final class JSONTests: XCTestCase {
     func testLiteralsBuildTrees() {

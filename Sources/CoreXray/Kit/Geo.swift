@@ -1,10 +1,8 @@
 import Foundation
 
-// GeoIP/GeoSite database files: inventorying the ones you have, and fetching
-// the ones you don't.
+// GeoIP/GeoSite database files: inventory and fetching.
 
-/// Which database a file holds. Mirrors the filenames apps deal with:
-/// `geosite.dat` catalogues hostnames, `geoip.dat` IP ranges.
+/// Which database a file holds.
 public enum XrayGeoDatabase: String, Sendable {
     case geosite
     case geoip
@@ -18,18 +16,11 @@ public enum XrayGeoDatabase: String, Sendable {
     }
 }
 
-/// Configure the URLs before the first download, then treat the instance
-/// as read-only: concurrent downloads are safe, concurrent
-/// reconfiguration is not.
-///
-/// URLs may be `https` (production) or `file` (tests and offline packs),
-/// anything `URLSession` downloads. Redirects are followed by the
-/// transport (the default Loyalsoldier "latest/download" links are
-/// redirects); authentication is not: a source behind auth needs a URL
-/// whose response is already authorized (signed link), because no
-/// headers or delegates are attached. Downloads trust the transport's
-/// TLS. A compromised source ships a compromised database, and the
-/// gate only checks shape, not signature, so pin sources you trust.
+/// Configure URLs before the first download, then treat the instance as
+/// read-only: concurrent downloads are safe, concurrent reconfiguration
+/// is not. URLs may be `https` or `file`. Redirects are followed;
+/// authentication is not. Downloads trust the transport TLS, and the gate
+/// checks shape, not signature.
 public final class XrayGeoDownloader: @unchecked Sendable {
     /// Default source for the IP database.
     public static let defaultGeoIPURL: URL = {
@@ -47,9 +38,8 @@ public final class XrayGeoDownloader: @unchecked Sendable {
         return url
     }()
 
-    /// Default source for the IP database. Lock-guarded: swapping
-    /// sources mid-download races the in-flight request, so treat both
-    /// URLs as set-once configuration.
+    /// Default source for the IP database. Lock-guarded; treat both URLs
+    /// as set-once configuration.
     public var geoIPURL: URL {
         get { stateLock.withLock { _geoIPURL } }
         set { stateLock.withLock { _geoIPURL = newValue } }
@@ -63,20 +53,15 @@ public final class XrayGeoDownloader: @unchecked Sendable {
     }
     private var _geoSiteURL: URL
 
-    /// Transport for downloads. `URLSession.shared` in production;
-    /// tests swap in a stubbed configuration. Set once before the first
-    /// download. Access is lock-guarded, but swapping it mid-download
-    /// races the in-flight request, so treat it as set-once
-    /// configuration.
+    /// Transport for downloads. Set once before the first download.
     internal var urlSession: URLSession {
         get { stateLock.withLock { _urlSession } }
         set { stateLock.withLock { _urlSession = newValue } }
     }
     private var _urlSession: URLSession = .shared
     private let stateLock = NSLock()
-    /// Serializes the stage-then-replace window across concurrent
-    /// fetches of the same file, so two upgrades can never interleave
-    /// a remove between the other's stage and move.
+    /// Serializes the stage-then-replace window across concurrent fetches
+    /// of the same file.
     private static let replaceLock = NSLock()
 
     internal init(
@@ -87,13 +72,9 @@ public final class XrayGeoDownloader: @unchecked Sendable {
         self._geoSiteURL = geoSiteURL ?? Self.defaultGeoSiteURL
     }
 
-    /// Downloads both databases into `directory`, creating it as needed
-    /// and replacing same-named files, atomically. Each file downloads
-    /// to a uniquely-named staging sibling and moves into place only
-    /// after the bytes land, so a kill between downloads never destroys
-    /// the file that was already good. Progress runs 0.0 to 1.0 across
-    /// both files; `onProgress` is called on the main actor and is
-    /// optional.
+    /// Downloads both databases into `directory`, creating it as needed and
+    /// replacing same-named files atomically. Progress runs 0.0 to 1.0
+    /// across both files.
     public func download(
         into directory: URL,
         geoIPURL: URL? = nil,
@@ -124,11 +105,7 @@ public final class XrayGeoDownloader: @unchecked Sendable {
     }
 
     /// Downloads only the databases in `databases` that are missing or
-    /// unreadable in `directory`, creating it as needed. Unlike
-    /// `download(into:)`, files already present are left alone.
-    /// Progress across the fetched files runs 0.0 to 1.0 when
-    /// `onProgress` is set. This is the upkeep path `ensureAssets`
-    /// uses, not the first-fetch path.
+    /// unreadable in `directory`, creating it as needed.
     func fetchMissing(
         _ databases: [XrayGeoDatabase],
         into directory: URL,
@@ -178,19 +155,10 @@ public final class XrayGeoDownloader: @unchecked Sendable {
         to destination: URL,
         progress: @Sendable @escaping (Double) -> Void
     ) async throws {
-        // Atomic by construction: the previous good file stays in place
-        // until the new bytes fully land in a staging sibling and pass
-        // the shape gate. A kill mid-download leaves the old database (or
-        // nothing at all), never a truncated one the gate would refuse.
-        //
-        // The staging name is unique per call: two concurrent fetches of
-        // the same destination (two sessions bootstrapping one directory)
-        // download side by side and serialize only across the
-        // sweep-then-stage-then-replace tail, so neither fails on the
-        // other's staging file. Last writer wins; both wrote bytes that
-        // passed the same gate, so either outcome is a good database.
-        // Stale staging siblings from a kill are swept under the same
-        // lock, best effort.
+        // Atomic: the previous file stays until the new bytes land in a
+        // staging sibling and pass the gate. Staging names are unique per
+        // call; concurrent fetches serialize across the tail. Last writer
+        // wins. Stale siblings are swept under the same lock.
         let staging = destination.appendingPathExtension("part-\(UUID().uuidString.prefix(8))")
         let current = DownloadTaskBox()
         do {
@@ -199,15 +167,13 @@ public final class XrayGeoDownloader: @unchecked Sendable {
                     var observation: NSKeyValueObservation?
                     let task = urlSession.downloadTask(with: URLRequest(url: url)) { tempURL, response, error in
                         observation?.invalidate()
-                        // Host plus path only in every message below: sources
-                        // are often signed links carrying account tokens.
+                        // Host plus path only: sources are often signed links.
                         let shown = (url.host ?? "") + url.path
                         if let error {
                             continuation.resume(throwing: Self.downloadError(error, url: url))
                             return
                         }
-                        // Non-HTTP responses (a `file:` URL resolves to a
-                        // plain URLResponse) are accepted as-is; only HTTP
+                        // Non-HTTP responses are accepted as-is; only HTTP
                         // responses are status-checked.
                         if let http = response as? HTTPURLResponse {
                             guard http.statusCode == 200 else {
@@ -222,34 +188,27 @@ public final class XrayGeoDownloader: @unchecked Sendable {
                             return
                         }
                         do {
-                            // The whole tail — sweep, stage, gate, replace —
-                            // runs under one lock, so a concurrent fetch of
-                            // the same file never sweeps or removes another
-                            // call's staging sibling. The sweep runs before
-                            // this call's staging sibling exists, so it only
-                            // removes stale orphans from killed downloads.
+                            // The whole tail runs under one lock. The sweep runs
+                            // before this staging sibling exists, so it only
+                            // removes stale orphans.
                             try Self.replaceLock.withLock {
                                 Self.sweepStagingSiblings(of: destination)
                                 try FileManager.default.moveItem(at: tempURL, to: staging)
-                                // Gate: a bad body (an HTML error page served
-                                // as 200) never displaces a good file. The
-                                // staging sibling is removed before throwing,
-                                // so a failure leaves no orphan behind.
+                                // A bad body never displaces a good file. The
+                                // staging sibling is removed before throwing.
                                 guard XrayGeoAssets.verify(at: staging.path) else {
                                     try? FileManager.default.removeItem(at: staging)
                                     throw XrayError.bridgeFailed(
                                         "download of \(shown) failed verification")
                                 }
                                 do {
-                                    // Atomic when the destination already
-                                    // exists: readers see the old database or
-                                    // the new one, never nothing.
+                                    // Atomic when the destination exists: readers
+                                    // see the old file or the new one.
                                     _ = try FileManager.default.replaceItemAt(
                                         destination, withItemAt: staging,
                                         backupItemName: nil, options: [])
                                 } catch {
-                                    // A first install has nothing to replace;
-                                    // fall back to a plain move only then.
+                                    // First install: fall back to a plain move.
                                     guard !FileManager.default.fileExists(atPath: destination.path) else { throw error }
                                     try? FileManager.default.removeItem(at: destination)
                                     try FileManager.default.moveItem(at: staging, to: destination)
@@ -265,7 +224,7 @@ public final class XrayGeoDownloader: @unchecked Sendable {
                     }
                     current.task = task
                     // Already cancelled while setting up: stop before leaving
-                    // a download running that nobody awaits.
+                    // a download running.
                     if Task.isCancelled { task.cancel() }
                     task.resume()
                 }
@@ -273,16 +232,13 @@ public final class XrayGeoDownloader: @unchecked Sendable {
                 current.task?.cancel()
             }
         } catch {
-            // Our own staging sibling never survives a failure: without
-            // cleanup every failed night would leave another orphan.
+            // Staging sibling never survives a failure.
             try? FileManager.default.removeItem(at: staging)
             throw error
         }
     }
 
-    /// Removes staging siblings `<name>.dat.part-*` left by a killed
-    /// download. Best effort: a directory we cannot list is not worth
-    /// failing the download over.
+    /// Removes staging siblings left by a killed download. Best effort.
     private static func sweepStagingSiblings(of destination: URL) {
         let directory = destination.deletingLastPathComponent()
         let prefix = destination.lastPathComponent + ".part-"
@@ -292,13 +248,10 @@ public final class XrayGeoDownloader: @unchecked Sendable {
         }
     }
 
-    /// Translates transport and filesystem failures into the package's
-    /// error type: timeouts surface as `.timedOut`, everything else as
-    /// `.bridgeFailed` naming the URL. `XrayError` and cooperative
-    /// cancellation pass through untouched. A caller cancel is never a
-    /// download failure. URLs are host-plus-path only: sources are often
-    /// signed links carrying account tokens, and error text lands in logs
-    /// and crash reports.
+    /// Maps transport and filesystem failures to package errors: timeouts
+    /// become `.timedOut`, everything else `.bridgeFailed` naming the URL.
+    /// `XrayError` and cancellation pass through. URLs are host-plus-path
+    /// only.
     private static func downloadError(_ error: Error, url: URL) -> Error {
         let shown = (url.host ?? "") + url.path
         if error is CancellationError { return error }
@@ -319,36 +272,18 @@ public final class XrayGeoDownloader: @unchecked Sendable {
     }
 }
 
-/// Fail-fast check for the geo databases a configuration depends on.
-/// The engine resolves `geosite:` / `geoip:` entries lazily at traffic
-/// time, so a missing file turns into broken routing at runtime.
-/// `validate()` passes and the user's requests silently dead-end. The
-/// gate runs during `XraySession.build` / `validate` / `start` (turn it off
-/// with `XraySessionOptions.geoCheck`) and refuses to launch when a rule references
-/// a database the engine will not find.
-///
-/// Plain domains and IPs never require a database; the check exists only
-/// for references like `geosite:category-ads` or `geoip:private`.
+/// Fail-fast check for geo databases a configuration depends on. Runs
+/// during `XraySession.build` / `validate` / `start`; disable with
+/// `XraySessionOptions.geoCheck`. Plain domains and IPs never require a
+/// database.
 public enum XrayGeoAssets: Sendable {
-    /// Directory lookup, mirroring the engine's own search
-    /// (`GetAssetLocation` in Xray-core's `common/platform`, verified
-    /// at v26.10.31): the document's `env` and the process environment
-    /// fold through the same lookup, dotted spelling
-    /// (`xray.location.asset`) before the underscore one
-    /// (`XRAY_LOCATION_ASSET`), then the engine's fixed fallbacks
-    /// (`/usr/local/share/xray`, `/usr/share/xray`, `/opt/share/xray`).
-    /// The executable's directory is the engine's default only when no
-    /// location is set anywhere, so it is appended only when nothing
-    /// else named a directory. `/usr/local/etc/xray` is deliberately
-    /// absent: the engine never looks there. Returns nothing when none
-    /// of the sources apply. Lookup locations are reported in the
-    /// thrown error instead.
+    /// Directory lookup mirroring the engine search: document `env`, then
+    /// process environment, dotted spelling before underscore, then fixed
+    /// fallbacks. The executable directory is appended only when nothing
+    /// else named a directory.
     static func candidateDirectories(env: XrayJSONObject?) -> [String] {
         var directories: [String] = []
-        // Pair each spelling's sources with the dotted one first: the
-        // engine's `EnvFlag` lookup tries the dotted name (from the
-        // document or the process, whichever set it) before the
-        // underscore one, so the gate checks in that order.
+        // Dotted spelling before underscore, matching engine lookup order.
         for key in ["xray.location.asset", "XRAY_LOCATION_ASSET"] {
             if let asset = env?[key]?.stringValue, !asset.isEmpty, !directories.contains(asset) {
                 directories.append(asset)
@@ -357,20 +292,12 @@ public enum XrayGeoAssets: Sendable {
                 directories.append(value)
             }
         }
-        // Whether any environment source (document env or process env,
-        // either spelling) named a directory, recorded before the fixed
-        // fallbacks below are appended.
+        // Recorded before fixed fallbacks are appended.
         let hasEnvSource = !directories.isEmpty
         for fixed in ["/usr/local/share/xray", "/usr/share/xray", "/opt/share/xray"] where !directories.contains(fixed) {
             directories.append(fixed)
         }
-        // Last resort, and only when nothing else named a directory:
-        // with a location set the engine never searches the
-        // executable's directory. The check runs against the
-        // environment sources above, before the fixed fallbacks: the
-        // fallbacks are always appended, so testing the list here
-        // would never be empty and the executable directory would
-        // never be searched.
+        // Only when nothing else named a directory.
         if !hasEnvSource,
            let executable = Bundle.main.executableURL?.deletingLastPathComponent().path,
            !executable.isEmpty,
@@ -380,24 +307,18 @@ public enum XrayGeoAssets: Sendable {
         return directories
     }
 
-    /// Walks a subtree collecting geo references. XrayDNS `hosts` objects
-    /// carry references as keys (`"geosite:malware": "127.0.0.1"`), so
-    /// both keys and values are considered. For `ext:` references see
-    /// `referencedExternalFiles`.
+    /// Walks a subtree collecting geo references. Both keys and values are
+    /// considered, since `hosts` objects carry references as keys.
     static func referenced(in config: XrayJSONObject) -> [XrayGeoDatabase] {
         collected(in: config).names.compactMap(XrayGeoDatabase.init)
     }
 
-    /// External data files named by `ext:` references
-    /// (`"ext:custom.dat:tag"` → `"custom.dat"`), sorted. These are not
-    /// `XrayGeoDatabase` cases. The engine loads them by filename, so
-    /// they travel separately into `check(externalFiles:env:)`.
+    /// External data files named by `ext:` references, sorted.
     static func referencedExternalFiles(in config: XrayJSONObject) -> [String] {
         collected(in: config).files.sorted()
     }
 
-    /// Single walk over the routing and dns sections, gathering both
-    /// `geosite:`/`geoip:` names and `ext:` filenames.
+    /// Single walk over routing and dns sections, gathering names and files.
     private static func collected(in config: XrayJSONObject) -> (names: Set<String>, files: Set<String>) {
         var names: Set<String> = []
         var files: Set<String> = []
@@ -407,7 +328,7 @@ public enum XrayGeoAssets: Sendable {
         return (names, files)
     }
 
-    /// The database name in a string like `"geosite:category-ads"`.
+    /// Database name in strings like `"geosite:category-ads"`.
     private static func database(named text: String) -> String? {
         for database in ["geosite", "geoip"] where text.hasPrefix("\(database):") {
             return database
@@ -415,14 +336,9 @@ public enum XrayGeoAssets: Sendable {
         return nil
     }
 
-    /// The data file in an `ext:` reference (`"ext:custom.dat:tag"` →
-    /// `"custom.dat"`): the filename sits between the prefix and the
-    /// final colon. A value with no second colon is a bare filename. An
-    /// empty filename (`"ext::tag"`) is kept as `""` rather than dropped,
-    /// so the gate rejects it with a naming-the-typo error instead of
-    /// passing a document the engine will fail on. Filenames with
-    /// several colons split at the last one. The engine's prefix/file
-    /// split assumes the same shape, so avoid colons in `ext:` filenames.
+    /// Data file in an `ext:` reference. An empty filename is kept as `""`
+    /// so the gate rejects it. Filenames with several colons split at the
+    /// last one; avoid colons in `ext:` filenames.
     static func externalFile(named text: String) -> String? {
         guard text.hasPrefix("ext:") else { return nil }
         let rest = String(text.dropFirst(4))
@@ -458,13 +374,9 @@ public enum XrayGeoAssets: Sendable {
         }
     }
 
-    /// Verifies every referenced database exists and parses near the
-    /// engine. Both databases start with the same protobuf framing byte
-    /// (field 1, wiretype 2), which catches the realistic corruptions:
-    /// zero-byte leftovers and HTML error pages saved as `.dat`. It
-    /// cannot catch a swapped pair. Both files share the framing byte,
-    /// so keep filenames straight. Throws `XrayError.geoAssets` naming
-    /// the database and every directory that was searched.
+    /// Verifies every referenced database exists and parses. Throws
+    /// `XrayError.geoAssets` naming the database and every directory
+    /// searched. Cannot catch a swapped pair; keep filenames straight.
     static func check(referenced databases: [XrayGeoDatabase], env: XrayJSONObject?) throws {
         guard !databases.isEmpty else { return }
         let directories = candidateDirectories(env: env)
@@ -489,10 +401,9 @@ public enum XrayGeoAssets: Sendable {
         }
     }
 
-    /// Verifies every `ext:`-referenced data file exists and reads like
-    /// a database. Bare filenames are searched in the candidate
-    /// directories; absolute paths are checked where they point.
-    /// Throws `XrayError.geoAssets` naming the file, like `check`.
+    /// Verifies every `ext:`-referenced file exists and reads like a
+    /// database. Bare filenames search candidate directories; absolute
+    /// paths are checked where they point.
     static func check(externalFiles files: [String], env: XrayJSONObject?) throws {
         guard !files.isEmpty else { return }
         let directories = candidateDirectories(env: env)
@@ -528,24 +439,16 @@ public enum XrayGeoAssets: Sendable {
         }
     }
 
-    /// A database counts as readable when it exists and opens with a
-    /// well-formed protobuf first field: tag `0x0A` (field 1,
-    /// wiretype 2), then a varint length the file actually holds.
-    /// Catching the length matters: a newline-prefixed text file
-    /// (`0x0A` plus ASCII) passes a first-byte check and then fails at
-    /// traffic time, and a truncated download passes it too. Both files
-    /// share the framing, so this still cannot catch a swapped pair.
-    /// Keep filenames straight.
+    /// A database counts as readable when it exists and opens with tag
+    /// `0x0A` followed by a varint length the file holds. Both files share
+    /// the framing, so this cannot catch a swapped pair.
     static func verify(at path: String) -> Bool {
         guard let file = FileHandle(forReadingAtPath: path) else { return false }
         defer { try? file.close() }
         let header = file.readData(ofLength: 12)
         guard header.count >= 2, header[header.startIndex] == 0x0A else { return false }
-        // Parse the varint length after the tag: up to 10 bytes, stop at
-        // the first byte without the continuation bit. Every shift and
-        // addition is overflow-checked: a crafted length (a maximum
-        // varint, over-long continuation run) fails closed instead of
-        // trapping.
+        // Parse the varint length after the tag. Every shift and addition
+        // is overflow-checked and fails closed.
         var length = 0
         var shift = 0
         var index = header.startIndex + 1
@@ -554,10 +457,7 @@ public enum XrayGeoAssets: Sendable {
             let byte = header[index]
             let chunk = Int(byte & 0x7F)
             if chunk != 0 {
-                // The chunk needs `need` significant bits; shifting it by
-                // `shift` is safe only when both fit in an Int. `shift`
-                // tops out at 63 and `need` at 7, so `shift + need`
-                // cannot itself overflow.
+                // Shifting by `shift` is safe only when both fit in an Int.
                 let need = Int.bitWidth - chunk.leadingZeroBitCount
                 guard shift + need <= Int.bitWidth else { return false }
                 length |= chunk << shift
@@ -569,11 +469,7 @@ public enum XrayGeoAssets: Sendable {
                 guard length > 0 else { return false }
                 let rest = header.count - (index - header.startIndex)
                 if rest >= length { return true }
-                // Header too short to hold the first field: fall back to
-                // the file size. A real database dwarfs its first field.
-                // `length` is positive here, so the total is assembled
-                // with overflow reporting instead of trapping on a
-                // hostile maximum varint.
+                // Header too short: fall back to the file size.
                 let (head, headOverflow) = 1.addingReportingOverflow(lengthBytes)
                 let (total, totalOverflow) = head.addingReportingOverflow(length)
                 guard !headOverflow, !totalOverflow,
@@ -588,16 +484,8 @@ public enum XrayGeoAssets: Sendable {
 
 extension Xray {
 
-    /// Writes a human-readable inventory of a GeoIP or GeoSite database file.
-    /// The summary lands next to the database at `<directory>/<database>.json`
-    /// (the engine appends `.json`, not `.txt`), listing
-    /// every code/region with its rule and category counts. Returns that
-    /// file's URL.
-    ///
-    /// - Parameters:
-    ///   - database: the database name without extension, e.g. "geosite".
-    ///   - kind: what the database describes.
-    ///   - directory: the folder holding the `.dat` file.
+    /// Writes a human-readable inventory of a database file next to it at
+    /// `<directory>/<database>.json`. Returns that file URL.
     public func writeGeoInventory(
         database: String,
         kind: XrayGeoDatabase,
@@ -608,18 +496,14 @@ extension Xray {
 }
 
 /// Fetches `geoip.dat` / `geosite.dat` into a directory, concurrently, with
-/// combined progress. Defaults point at the lightweight rule sets VPN apps
-/// usually ship; pass your own URLs to override either file.
+/// combined progress.
 ///
 /// ```swift
 /// let downloader = Xray.shared.geoDownloader()
 /// try await downloader.download(into: dataDir) { print($0) }
 /// ```
 
-/// Holds the in-flight download task so cooperative cancellation can
-/// reach it: `URLSession.downloadTask` only learns about a cancel
-/// through the task object. Lock-disciplined; the box outlives the
-/// assignment race between setup and `onCancel`.
+/// Holds the in-flight download task for cooperative cancellation.
 private final class DownloadTaskBox: @unchecked Sendable {
     private let lock = NSLock()
     private var _task: URLSessionTask?
@@ -630,8 +514,7 @@ private final class DownloadTaskBox: @unchecked Sendable {
     }
 }
 
-/// Averages per-file fractions into one number. Thread-safe for the two
-/// concurrent download tasks reporting in.
+/// Averages per-file fractions into one number. Thread-safe.
 private final class ProgressTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var ip: Double = 0
@@ -655,10 +538,7 @@ private final class ProgressTracker: @unchecked Sendable {
         if let ip { self.ip = ip }
         if let site { self.site = site }
         let total = (self.ip + self.site) / 2
-        // KVO fraction updates fire per packet. Reporting every one
-        // would hop to the main actor hundreds of times per second for
-        // a number the UI rounds to a percent. Report on 1% movement
-        // and always on completion.
+        // Report on 1% movement and always on completion.
         let shouldReport = total >= 1.0 || abs(total - lastReported) >= 0.01
         if shouldReport { lastReported = total }
         lock.unlock()
@@ -678,18 +558,10 @@ extension Xray {
 
 // Asset bootstrapping: fetch only what the launch needs.
 extension Xray {
-    /// Makes sure every geo database the launch needs is present and
-    /// readable in `directory`, downloading only what is missing or
-    /// corrupt, then returns the directory for `options(environment:)`.
-    /// Pass the values you assemble with: references are scanned from the
-    /// assembled `XrayConfig` when given, and the engine's fixed search order
-    /// (document env, process env, fixed fallbacks, executable directory
-    /// as a last resort) means a document
-    /// that needs no `geosite:`/`geoip:` rule needs no download at all.
-    /// Unlike `XrayGeoDownloader.download(into:)`, files already present are
-    /// never refetched. A configuration that is given but does not parse
-    /// throws instead of downloading: garbage in must not become
-    /// two downloads.
+    /// Ensures needed geo databases are present and readable in
+    /// `directory`, downloading only what is missing or corrupt, then
+    /// returns the directory. A given config that does not parse throws
+    /// instead of downloading.
     public func ensureAssets(
         for config: XrayConfig? = nil,
         databases: [XrayGeoDatabase]? = nil,
@@ -715,9 +587,7 @@ extension Xray {
         return directory
     }
 
-    /// Test seam for `ensureAssets`: same scan, but the fetch runs through
-    /// your downloader. Point its `urlSession` at a stubbed configuration
-    /// and no packet leaves the machine.
+    /// Test seam for `ensureAssets` using your downloader.
     internal func ensureAssets(
         for config: XrayConfig? = nil,
         databases: [XrayGeoDatabase]? = nil,

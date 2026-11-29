@@ -1,8 +1,7 @@
 import Foundation
 
-// Latency measurement through the engine. Stopped-engine precondition and
-// argument validation live in the Kit layer (`Kit/Ping.swift`); this
-// only encodes the task and decodes the answers.
+// Latency measurement through the engine. Validation lives in `Kit/Ping.swift`.
+
 
 internal final class PingCalls {
     /// Never instantiated: all members are static.
@@ -15,9 +14,8 @@ internal final class PingCalls {
     ) throws -> [XrayPingResult] {
         let payload = Xray.PingTaskPayload(configs: targets, timeout: timeout, url: url)
         let response = try EngineTransport.send(.ping, payload: payload)
-        // Happy path first. The strict failure is kept, so the fallback
-        // can report both causes instead of discarding the more
-        // informative one.
+        // Strict path first; keep its failure so the fallback can report
+        // both causes.
         let strictOutcomes: [XrayPingResult]?
         let strictError: Error?
         do {
@@ -28,8 +26,7 @@ internal final class PingCalls {
             strictOutcomes = nil
             strictError = error
         }
-        // A missing `results` key is a shape error, not an empty batch:
-        // strict decoding keeps it loud instead of returning silence.
+        // Missing `results` is a shape error, not an empty batch.
         if let strictOutcomes {
             guard strictOutcomes.count == targets.count else {
                 throw XrayError.bridgeFailed(
@@ -38,9 +35,8 @@ internal final class PingCalls {
             }
             return strictOutcomes
         }
-        // One bad entry must not poison the batch: decode element-wise
-        // and synthesize a failure result for whatever doesn't parse, so
-        // result[i] still answers targets[i].
+        // One bad entry must not poison the batch: decode element-wise so
+        // result[i] still answers target[i].
         let rawOutcomes: [XrayJSONValue]
         do {
             let raw = try EngineTransport.envelope(of: response, as: Xray.RawPingAnswers.self)
@@ -63,8 +59,7 @@ internal final class PingCalls {
             do {
                 data = try encoder.encode(element)
             } catch {
-                // `XrayJSONValue` encodes by construction. A failure here
-                // names our side, not the engine's.
+                // Names our side, not the engine.
                 return XrayPingResult(
                     succeeded: false,
                     latencyMilliseconds: 0,
@@ -75,18 +70,15 @@ internal final class PingCalls {
                 parsedAny = true
                 return result
             }
-            // Client-side fallback marker: synthesized locally, so the
-            // prefix keeps it distinguishable from a failure the engine
-            // itself measured and reported.
+            // Local fallback marker, distinct from an engine-measured failure.
             return XrayPingResult(
                 succeeded: false,
                 latencyMilliseconds: 0,
                 failureReason: "client fallback — the engine answered with an undecodable measurement"
             )
         }
-        // Zero parseable out of N signals a schema
-        // the client no longer reads. Synthesizing failures would report
-        // live servers as down; throw with both causes instead.
+        // Zero parseable signals an unreadable schema. Throw with both causes
+        // instead of reporting live servers as down.
         guard parsedAny else {
             throw XrayError.bridgeFailed(
                 "ping answers undecodable (strict: \(strictError.map { "\($0)" } ?? "none"); raw: no element parsed as a measurement)"
@@ -111,8 +103,7 @@ extension Xray {
         }
     }
 
-    /// Same envelope with untyped outcomes, for the element-wise
-    /// fallback when one entry breaks the strict decode.
+    /// Untyped-outcome envelope for the element-wise fallback.
     internal struct RawPingAnswers: Decodable, Sendable {
         let outcomes: [XrayJSONValue]
 

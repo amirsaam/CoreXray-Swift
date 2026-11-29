@@ -1,16 +1,12 @@
 import Foundation
 
-// Port discovery on the shared instance. `findAvailablePorts` is the cheap
-// snapshot for anything that needs a free number; `verifyAvailablePorts`
-// adds the local bind check for ports the engine will actually listen on.
+// Port discovery. `findAvailablePorts` is the snapshot for a free number;
+// `verifyAvailablePorts` adds the local bind check for engine listeners.
 
 extension Xray {
     /// Asks the engine for TCP ports nothing else on this machine is
-    /// currently listening on, by checking. It reserves nothing. The answer
-    /// is a snapshot, and a port can be taken between the answer and your
-    /// launch. Use for the inbound `port` fields of configurations that
-    /// listen locally, so every launch can sit on a fresh port instead of
-    /// a hardcoded one.
+    /// listening on. Reserves nothing; the answer is a snapshot that can be
+    /// taken before launch. Use for local inbound `port` fields.
     public func findAvailablePorts(count: Int = 1, excluding: [Int] = []) throws -> [Int] {
         guard count > 0 else {
             throw XrayError.invalidInput("findAvailablePorts needs a count of at least 1")
@@ -25,11 +21,9 @@ extension Xray {
     }
 
     /// Same as `findAvailablePorts`, but every returned port also passes a
-    /// real TCP bind against 127.0.0.1 first. The engine answer is a
-    /// snapshot, and something else can grab a port between the answer and
-    /// your launch. Ports that fail the bind are skipped (and never
-    /// returned twice); throws `.bridgeFailed` when not enough bindable
-    /// ports turn up. Prefer it for any port the engine will listen on.
+    /// TCP bind against 127.0.0.1. Ports that fail the bind are skipped;
+    /// throws `.bridgeFailed` when not enough bindable ports turn up.
+    /// Prefer it for any port the engine will listen on.
     public func verifyAvailablePorts(count: Int = 1, excluding: [Int] = []) throws -> [Int] {
         guard count > 0 else {
             throw XrayError.invalidInput("verifyAvailablePorts needs a count of at least 1")

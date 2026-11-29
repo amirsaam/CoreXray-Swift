@@ -60,8 +60,7 @@ let config = try a.assemble()
 try session.start(config)
 ```
 
-One call covers the no-tuning case. It runs the same pipeline with defaults
-for entries:
+For the no-tuning case, one call runs the same pipeline with entry defaults:
 
 ```swift
 let config = try engine.proxyConfiguration(
@@ -110,7 +109,7 @@ Notes for production:
 
 - `autoOutboundsInterface: "auto"` is emitted only when a routing table
   is set without an explicit interface. Pass `autoSystemRoutingTable`
-  and you get the self-routing-loop protection.
+  for self-routing-loop protection.
 - Launching a descriptor-less TUN document clears stale `xray.tun.fd` from
   the process. Assembling alone never touches process state. The engine
   applies `env` but never unsets it.

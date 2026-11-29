@@ -1,8 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Live-engine queries: version, idle state, ports, conversion. These download
-// the versioned binary artifact once, then run against it like any consumer.
+// Live engine queries: version, idle state, ports, conversion.
 
 final class XrayTests: XCTestCase {
     func testVersionLooksLikeCalVer() throws {
@@ -69,8 +68,7 @@ final class XrayTests: XCTestCase {
     }
 
     func testOversizedRequestFailsFastBeforeTheBridge() {
-        // The engine refuses anything above 16 MiB; the kit mirrors the
-        // bound so oversized requests never cross the bridge at all.
+        // Requests above 16 MiB never cross the bridge.
         let oversized = String(repeating: "x", count: EngineTransport.maxRequestBytes + 1)
         do {
             _ = try Xray.shared.sendRawRequest(oversized)
@@ -86,8 +84,7 @@ final class XrayTests: XCTestCase {
     }
 
     func testSmallRequestStillReachesTheEngine() throws {
-        // Proves the guard only trips its own case: a small garbage request
-        // reaches the engine and comes back as an engine failure.
+        // Small garbage reaches the engine and returns an engine failure.
         XCTAssertThrowsError(try Xray.shared.sendRawRequest("{\"apiVersion\":3,\"method\":\"no-such-method\"}")) { error in
             guard case XrayError.engineFailed = error else {
                 return XCTFail("expected .engineFailed, got \(error)")

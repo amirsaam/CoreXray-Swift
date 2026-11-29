@@ -20,21 +20,15 @@ internal final class EngineTransport {
     /// and the round trip. The message matches the engine's own.
     internal static let maxRequestBytes = 16 * 1_024 * 1_024
 
-    /// Serializes every byte that crosses the C boundary. The engine is
-    /// process-global, so all traffic shares one lane: no two calls
-    /// interleave inside `CGoInvoke`, and callers need no locking of their
-    /// own. Every call here blocks its caller thread while queued.
-    /// Long `ping` and launch calls block too. Never run a package
-    /// call on the main thread, and never call back into the engine from
-    /// `transform` or `logger` closures: the lane does not re-enter, and
-    /// a callback that calls in wedges its own thread until the outer
-    /// call returns.
+    /// Serializes all C boundary traffic. No two calls interleave inside
+    /// `CGoInvoke`; callers need no locking. Every call blocks its thread
+    /// while queued. Never run on the main thread, and never call back
+    /// into the engine from `transform` or `logger` closures: the lane
+    /// does not re-enter.
     private static let lane = DispatchQueue(label: "CoreXray.engine", qos: .userInitiated)
 
-    /// What is executing on the lane right now, if anything. Set inside
-    /// `withLane` (only while actually executing, never while queued), so
-    /// `health()` can tell a legitimately busy bridge from a wedged one:
-    /// a fresh record means work in progress, a stale one means stuck.
+    /// Lane record for `health()`: set only while executing, never while
+    /// queued. Fresh means work in progress, stale means stuck.
     private static let occupancyLock = NSLock()
     private static var occupancyMethod: String?
     private static var occupancySince: Date?
@@ -47,8 +41,8 @@ internal final class EngineTransport {
         var token: UInt64
     }
 
-    /// The current lane record, if a call is executing. Nil when idle or
-    /// when calls are only queued (queueing sets nothing by design).
+    /// Current lane record, if a call is executing. Nil when idle or when
+    /// calls are only queued.
     internal static func currentOccupancy() -> LaneOccupancy? {
         occupancyLock.withLock {
             guard let method = occupancyMethod, let since = occupancySince else { return nil }
@@ -56,10 +50,8 @@ internal final class EngineTransport {
         }
     }
 
-    /// Runs `work` on the serial lane with an occupancy record held for
-    /// exactly the execution window. The record is set inside the lane
-    /// block, so queueing sets nothing: a present record always means a
-    /// call is executing right now, never that one is waiting behind it.
+    /// Runs `work` on the serial lane, holding the occupancy record only
+    /// for execution.
     private static func withLane<T>(method: String, _ work: () throws -> T) throws -> T {
         return try lane.sync {
             let token: UInt64 = occupancyLock.withLock {
@@ -80,8 +72,7 @@ internal final class EngineTransport {
         }
     }
 
-    /// Test seam: holds the lane (with an occupancy record) for `seconds`
-    /// without touching the engine, so tests can simulate a busy bridge.
+    /// Test seam: holds the lane for `seconds` without touching the engine.
     internal static func testHoldLane(method: String = "test", seconds: TimeInterval) {
         try? withLane(method: method) { Thread.sleep(forTimeInterval: seconds) }
     }
@@ -95,24 +86,10 @@ internal final class EngineTransport {
         }
     }
 
-    /// Lowest-level call: everything above goes through the serial lane.
-    /// Size-checked here. The check covers the final envelope text with framing.
-    /// A missing engine answer throws
-    /// `.bridgeFailed` outright instead of a fabricated failure envelope,
-    /// so a dead bridge can never look like an engine verdict.
-    /// `CGoInvoke` takes a NUL-terminated copy of the UTF-8 bytes and the
-    /// answer comes back the same way (`String(cString:)`): a response
-    /// that is not valid UTF-8 is repaired with replacement characters
-    /// rather than trapping, and a bridge that returns an
-    /// unterminated pointer would over-read. All four hold by the pinned
-    /// engine's contract (input copied via C.GoString, output malloc'd
-    /// for `CGoFree`, `runXray` blocking until up, `testXray` applying
-    /// document `env`): verified against the libXray/xray-core sources
-    /// at the pinned tag, not just trusted from binaries. If `CGoInvoke`
-    /// itself wedges, the lane wedges with it: every
-    /// later call queues behind it forever. `health()` detects this state
-    /// (bounded round-trip); recovery is a process restart, because only
-    /// the engine owns its stuck goroutine.
+    /// Lowest-level call through the serial lane, size-checked on the final
+    /// envelope text. A missing answer throws `.bridgeFailed`. Invalid UTF-8
+    /// is repaired, not trapped. If `CGoInvoke` wedges, the lane wedges;
+    /// `health()` detects it and recovery is a process restart.
     internal static func rawCall(_ request: String, source: String = "bridge") throws -> String {
         try guardRequestSize(request)
         // One pass: the byte buffer is built once and handed over
@@ -129,10 +106,8 @@ internal final class EngineTransport {
         }
     }
 
-    /// Async variant of `rawCall`: the lane work runs on the lane's own
-    /// thread and the caller's task suspends instead of parking a
-    /// cooperative-pool thread in a blocking wait. Async start paths use
-    /// this; sync paths keep `rawCall`.
+    /// Async variant of `rawCall`: lane work runs on the lane thread and the
+    /// caller task suspends.
     internal static func rawCallAsync(_ request: String, source: String = "bridge") async throws -> String {
         try guardRequestSize(request)
         return try await withCheckedThrowingContinuation { continuation in
@@ -166,7 +141,6 @@ internal final class EngineTransport {
         }
     }
 
-    /// Sends an operation with no payload.
     internal static func send(_ method: Xray.Method) throws -> String {
         try rawCall("""
         {"apiVersion":\(protocolVersion),"method":"\(method.rawValue)"}
@@ -180,14 +154,12 @@ internal final class EngineTransport {
         """, source: method.rawValue)
     }
 
-    /// Sends an operation with a payload, encoding it as JSON.
     internal static func send<Payload: Encodable>(_ method: Xray.Method, payload: Payload) throws -> String {
         let data: Data
         do {
             data = try JSONEncoder().encode(payload)
         } catch {
-            // Programmer error on our side, not a bridge failure: the
-            // payload never reached the engine.
+            // Payload never reached the engine.
             throw XrayError.invalidInput("request payload could not be encoded: \(error.localizedDescription)")
         }
         guard let text = String(data: data, encoding: .utf8) else {
@@ -198,8 +170,7 @@ internal final class EngineTransport {
         """, source: method.rawValue)
     }
 
-    /// Async variant of `send` with a payload: same envelope, no parked
-    /// pool thread. Payload encoding stays on the caller (fast, no lane).
+    /// Async `send` with payload: same envelope, no parked pool thread.
     internal static func sendAsync<Payload: Encodable>(_ method: Xray.Method, payload: Payload) async throws -> String {
         let data: Data
         do {
@@ -215,14 +186,8 @@ internal final class EngineTransport {
         """, source: method.rawValue)
     }
 
-    /// Parses a raw engine response into its envelope. The decode cause
-    /// is kept in the message: "unreadable" alone never says which key
-    /// broke shape. Depth-checked first: the payload decodes
-    /// recursively, so a hostile nesting depth (a thousand open braces
-    /// in a row) would exhaust the stack. That crash is uncatchable. No
-    /// error type can report. Legitimate engine answers nest a dozen
-    /// deep at most; anything past 128 is an attack or corruption, and
-    /// is rejected before decoding starts.
+    /// Parses a raw engine response into its envelope. Depth-checked first:
+    /// nesting past 128 is rejected before decoding to avoid stack overflow.
     internal static func envelope<Payload: Decodable>(
         of response: String,
         as type: Payload.Type
@@ -235,9 +200,8 @@ internal final class EngineTransport {
         }
     }
 
-    /// One cheap pass over the response text counting object/array
-    /// nesting outside strings. String-aware (escapes honored), so a
-    /// brace inside a quoted value never counts.
+    /// Counts object/array nesting outside strings. String-aware, so braces
+    /// inside quoted values never count.
     private static func checkNestingDepth(of response: String, limit: Int = 128) throws {
         var depth = 0
         var inString = false
@@ -262,16 +226,13 @@ internal final class EngineTransport {
         }
     }
 
-    /// Unwraps an envelope into its payload, raising `XrayError` on
-    /// engine-reported failures. For status-only operations the payload is an
-    /// empty object, so callers pass that unless they expect structured data.
+    /// Unwraps an envelope payload, throwing `XrayError` on engine-reported
+    /// failure.
     internal static func resolved<Payload: Decodable>(
         _ envelope: Xray.EngineEnvelope<Payload>
     ) throws -> Payload {
         guard envelope.succeeded else {
-            // An empty message is not information: say the engine stayed
-            // silent instead of handing the caller an empty string to
-            // switch on.
+            // Empty message normalizes to a default.
             let message = envelope.failure.flatMap { $0.isEmpty ? nil : $0 }
             throw XrayError.engineFailed(message ?? "engine failure with no message")
         }
@@ -281,7 +242,6 @@ internal final class EngineTransport {
         return payload
     }
 
-    /// Runs an operation and returns its decoded payload.
     internal static func ask<Payload: Decodable>(
         _ method: Xray.Method,
         as type: Payload.Type
@@ -289,7 +249,6 @@ internal final class EngineTransport {
         try resolved(envelope(of: try send(method), as: Payload.self))
     }
 
-    /// Runs an operation with a payload and returns its decoded payload.
     internal static func ask<Payload: Decodable, Sent: Encodable>(
         _ method: Xray.Method,
         payload: Sent,
@@ -298,23 +257,17 @@ internal final class EngineTransport {
         try resolved(envelope(of: try send(method, payload: payload), as: Payload.self))
     }
 
-    /// Runs a status-only operation, checking the envelope for success.
-    /// The `data` body decodes as an optional value the caller
-    /// discards: the Go side has answered success with missing, null,
-    /// object, and scalar `data` across versions, and a scalar body is
-    /// still a successful operation. Only `success`/`error` decide,
-    /// and no body shape can fail the call.
+    /// Runs a status-only operation. Only `success`/`error` decide; no body
+    /// shape can fail the call.
     internal static func acknowledge(_ method: Xray.Method) throws {
         try resolvedStatus(envelope: envelope(of: try send(method), as: XrayJSONValue?.self))
     }
 
-    /// Runs a status-only operation with a payload, checking the envelope.
     internal static func acknowledge<Sent: Encodable>(_ method: Xray.Method, payload: Sent) throws {
         try resolvedStatus(envelope: envelope(of: try send(method, payload: payload), as: XrayJSONValue?.self))
     }
 
-    /// Async variants of `ask`/`acknowledge`: same envelopes, no parked
-    /// pool thread. Sync callers keep the variants above.
+    /// Async `ask`/`acknowledge` variants: same envelopes, no parked pool thread.
     internal static func askAsync<Payload: Decodable>(
         _ method: Xray.Method,
         as type: Payload.Type
@@ -338,9 +291,8 @@ internal final class EngineTransport {
         try resolvedStatus(envelope: envelope(of: try await sendAsync(method, payload: payload), as: XrayJSONValue?.self))
     }
 
-    /// Unwraps a status envelope: engine-reported failure raises
-    /// `XrayError`, success returns. Never reads the body, so no body
-    /// shape can fail a call the engine reported as successful.
+    /// Unwraps a status envelope. Never reads the body, so no body shape can
+    /// fail a call the engine reported as successful.
     internal static func resolvedStatus<Payload: Decodable>(envelope: Xray.EngineEnvelope<Payload>) throws {
         guard envelope.succeeded else {
             let message = envelope.failure.flatMap { $0.isEmpty ? nil : $0 }
@@ -348,11 +300,8 @@ internal final class EngineTransport {
         }
     }
 
-    /// Serializes a JSON tree to compact text, keys sorted so two builds of
-    /// the same intent diff cleanly. `XrayJSONValue` is always encodable
-    /// when read from a document, but transform closures can inject
-    /// foreign values. Either way the value never reached the engine,
-    /// so a failure here is `invalidInput`, not a bridge failure.
+    /// Serializes a JSON tree to compact text with sorted keys. Failures are
+    /// `invalidInput`: the value never reached the engine.
     internal static func serialize(_ value: XrayJSONValue) throws -> String {
         do {
             let encoder = JSONEncoder()
@@ -371,8 +320,7 @@ internal final class EngineTransport {
 }
 
 extension Xray {
-    /// The operations the engine understands, keyed by the strings its Go
-    /// side dispatches on.
+    /// Engine operations, keyed by the strings the Go side dispatches on.
     internal enum Method: String, Sendable {
         case sparePorts = "getFreePorts"
         case decodeSubscription = "decodeSubscriptionText"
@@ -401,8 +349,7 @@ extension Xray {
         }
     }
 
-    /// Wraps a plain `xrayJson` string, the shape engine status operations
-    /// and config round-trips read.
+    /// Wraps a plain `xrayJson` string for status operations and round-trips.
     internal struct ConfigPayload: Encodable, Sendable {
         let xrayJson: String
     }

@@ -2,8 +2,7 @@
 
 Panels serve server lists as text at a URL: one share link per line, a
 single link, a base64 blob, or, for panels that encrypt, an Age-armored
-blob. Three stages and three calls run on every launch. Nothing is cached
-between launches.
+blob. Three stages run on every launch. Nothing is cached between launches.
 
 ## Step 1. Fetch
 
@@ -56,15 +55,13 @@ if routingNeedsGeo {
 ## The one-call variant
 
 Fetch, unwrap, top up geo assets, and launch under a deadline. Every
-call runs fresh and stores nothing. Feeds are capped at the engine's
-16 MiB limit, and the fetch plus the geo top-up share one
-`timeoutSeconds` budget enforced by a wall clock, not the request's idle
-timer: a server that drips bytes to defeat idle timeouts still ends in
-about `timeoutSeconds`. The launch then runs under the separate
-`deadline`, so the whole call ends within about `timeoutSeconds` plus
-`deadline`. A feed that parses as a JSON object launches as a full
-document; anything else converts as share links. Anything bigger or
-slower is treated as wrong:
+call runs fresh and stores nothing. Feeds are capped at the engine 16 MiB
+limit. The fetch plus the geo top-up share one `timeoutSeconds` budget
+enforced by a wall clock, not the request idle timer: a server that drips
+bytes still ends in about `timeoutSeconds`. The launch runs under the
+separate `deadline`, so the whole call ends within about `timeoutSeconds`
+plus `deadline`. A feed that parses as a JSON object launches as a full
+document; anything else converts as share links. Bigger or slower fails:
 
 ```swift
 try await session.start(
@@ -77,16 +74,15 @@ try await session.start(
 )
 ```
 
-Prefer the manual three stages when the UI needs the server list (names,
-ping ranking, see `06-ping.md`). Prefer the one-call form for "just
-reconnect to the subscription" buttons. Asset-directory precedence inside
-the one-call form: your `options.environment` first, then an
-`xray.location.asset` the feed text itself carries, then `assetDirectory`.
-So a feed that pins its own asset path wins over the directory you pass.
+Use the manual three stages when the UI needs the server list (names,
+ping ranking, see `06-ping.md`). Use the one-call form for reconnect
+buttons. Asset-directory precedence inside the one-call form:
+`options.environment` first, then `xray.location.asset` the feed text
+carries, then `assetDirectory`.
 
 ## Single-link input
 
-A lone `vless://...` pasted by the user is a one-line feed. It takes
+A lone `vless://...` is a one-line feed. It takes
 the same path, with no special case:
 
 ```swift
@@ -94,5 +90,5 @@ try engine.validate(.shareLinks(pasted))   // cheapest bad-input rejection
 let config = try engine.configuration(.shareLinks(pasted))
 ```
 
-`remarks` from the link's `#fragment` survive conversion and land in the
-document. That is the server name your list shows.
+`remarks` from the link `#fragment` survive conversion and land in the
+document. That is the server name the list shows.

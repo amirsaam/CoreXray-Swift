@@ -1,9 +1,8 @@
 # 01. Running the core from full JSON
 
-When you already own a complete Xray configuration document, skip the
-assembler entirely. This covers documents exported from another client,
-generated server-side, or hand-written. The session starts any full
-document as-is.
+Use this when you hold a complete Xray configuration document: exported
+from another client, generated server-side, or hand-written. The session
+starts the document as-is, without the assembler.
 
 ## Step 1. Hold a session
 
@@ -37,7 +36,7 @@ let quieter = try engine.configuration(.json(edited))
 ```
 
 `configuration(.json(_))` stores text untouched. It parses nothing and
-launches nothing. Validation and launch happen in the steps below.
+launches nothing.
 
 ## Step 3. Validate before launching
 
@@ -85,9 +84,8 @@ try session.stop()              // safe when idle; clears the instance
 session.connectedSince          // nil again. Your "disconnected" label
 ```
 
-`stop()` keeps the last run's engine log tail on disk for the "why did it
-drop" screen. See `05-logging.md`. Starting again replaces the instance, so there is no
-second instance to clean up.
+`stop()` keeps the last run engine log tail on disk for forensics.
+See `05-logging.md`. Starting again replaces the instance.
 
 ## Rules that throw
 

@@ -2,8 +2,8 @@
 
 Proxy mode needs no system integration. TUN mode covers all-device
 traffic and shows the VPN icon. It needs a Packet Tunnel Provider target,
-and the engine must run INSIDE it. The utun fd the system creates belongs
-to the provider process, and the fd cannot cross processes.
+and the engine must run inside it. The utun fd belongs to the provider
+process and cannot cross processes.
 
 ## Step 1. The target
 
@@ -21,15 +21,14 @@ to the provider process, and the fd cannot cross processes.
 
 Memory budget: providers are jetsam-limited to 50 MiB for a packet
 tunnel on current iOS. The Go runtime plus referenced `.dat` files fits,
-but keep `geo` OUT of the provider unless routing needs it. Plain rules
-need no geodata under gate semantics, and every megabyte in the provider
-is one you cannot spend elsewhere. Ship `.dat` files in the app. Copy
+but keep `geo` out of the provider unless routing needs it. Plain rules
+need no geodata under gate semantics. Ship `.dat` files in the app. Copy
 only referenced ones into the group container when `ensureAssets` says
 the config needs them.
 
 ## Step 2. The provider start path
 
-Order matters here. Do settings first, since the system needs routes
+Order matters. Do settings first; the system needs routes
 before traffic. Descriptor comes second, launch third, counters after.
 Never write a read-packets loop. The engine owns the fd and reads it
 itself.
@@ -115,46 +114,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
 iOS kills provider processes that exceed their jetsam ceiling with no
 warning and no callback. For a packet tunnel that ceiling is **50 MiB**
-on current iOS. The Xray team states it as known-certain in
+on current iOS. The Xray team states it in
 [XTLS/Xray-core#4422](https://github.com/XTLS/Xray-core/issues/4422),
 with app proxy and DNS proxy at 15, filter control/data at 50, app push
-at 24. History: 5-6 MB originally, raised to 15 MB in iOS 10 beta 2
-(Psiphon's [rdar://27660401](http://www.openradar.appspot.com/27660401)),
-then to 50 MB in iOS 15. The radar's own originator reported this and
-closed it as resolved. There is still no API, Info.plist key, or
-documented entitlement to raise it further. On stock iOS the ceiling is
-system-imposed and not negotiable. A kill looks exactly like a random
-disconnect, which is why providers "mysteriously drop" only in the
-field. Limits are relaxed under the Xcode debugger, so you cannot
+at 24. There is no API, Info.plist key, or
+documented entitlement to raise it. On stock iOS the ceiling is
+system-imposed and not negotiable. A kill looks like a random
+disconnect. Limits are relaxed under the Xcode debugger, so you cannot
 reproduce this attached. Diagnose it in `Settings → Privacy → Analytics
 → Analytics Data`: a `JetsamEvent` with reason `per-process-limit`
 naming your provider is the fingerprint.
 
-So what are the "70 MB clients"? No stock-iOS mechanism reaches past
-50. A 70 MB *setting* is the client's own guard, not the system
-ceiling, and the engine still dies at 50 regardless of what the UI
-says. (Streisand, for one, exposes its own memory-limitation toggle in
+A 70 MB *setting* is the client own guard, not the system
+ceiling, and the engine still dies at 50 regardless of the UI.
+(Streisand exposes its own memory-limitation toggle in
 settings. That is app-level policy, not an entitlement.) The only published
-how-to for actually raising the ceiling (Nov 2022) is explicitly a
-**jailbreak** method. It patches the jetsam property lists, where
-per-process limits are just numbers in a plist. Anything else showing
-high memory is measuring something else: the macOS provider (no such
+method for raising the ceiling (Nov 2022) is a
+**jailbreak** method. Anything else showing
+high memory measures something else: the macOS provider (no such
 ceiling), the containing **app** process instead of the provider, or a
-debug build running relaxed. If someone offers you a stock-iOS
-mechanism, ask for the entitlement string. Without one, it is one of
-the above.
+debug build running relaxed.
 
 What remains is footprint. Geo dominates it:
 
-Referenced categories decide the cost, not files. The engine now mmaps
+Referenced categories decide the cost, not files. The engine mmaps
 a referenced `.dat` (upstream `XTLS/Xray-core#5480`, shipped in the core
-we pin), so file size is no longer the bill. The unmarshalled rules are.
+we pin), so file size is not the bill. The unmarshalled rules are.
 Scale from #4422: `geosite:ads` (749 rules) loads fine, while
 `geosite:category-ads-all` (65,565 rules) and `geosite:cn` (94,767
-rules) crash the tunnel. Upstream's own conclusion: on iOS only
+rules) crash the tunnel. On iOS only
 slimmed-down geofiles survive. A full Loyalsolider `geosite.dat`
 (~21 MB on disk) leaves no room for the runtime once big categories
-unmarshal. `ensureAssets` fetches only referenced databases, but *you*
+unmarshal. `ensureAssets` fetches only referenced databases, but you
 choose which categories the config references. Prefer `geosite:ads`
 over `category-ads-all`, split regions out of `cn`, and never
 reference a giant category "just in case".
@@ -166,21 +157,19 @@ app process has gigabytes. Do all networking there, write finished
 read them.
 
 The engine caps itself on iOS and tvOS: libXray pins the heap around
-30 MiB with aggressive GC at the first `runXray`, and your own
-`setenv("GOMEMLIMIT=...")` does not move it. So there is nothing to tune
-here, only to fit inside: Go heap plus unmarshalled geo plus provider
-overhead must stay under 50. The same cap does not cover the calls
-before the first launch (`ping`, `validate`, geo inventory): keep those
-off the provider, or at least off giant databases. Upstream suggests leaving
-~20 MiB for the running proxy on top of startup peak. Then measure with
-`os_proc_available_memory()`, not with a setting. It will not stop a leak,
-but knowing the ceiling turns unbounded growth into early, explicable
-failures instead of silent jetsam kills.
+30 MiB with aggressive GC at the first `runXray`, and
+`setenv("GOMEMLIMIT=...")` does not move it. Go heap plus unmarshalled
+geo plus provider overhead must stay under 50. The same cap does not
+cover the calls before the first launch (`ping`, `validate`, geo
+inventory): keep those off the provider, or at least off giant
+databases. Upstream suggests leaving ~20 MiB for the running proxy on
+top of startup peak. Measure with
+`os_proc_available_memory()`. It will not stop a leak.
 
-Watch headroom instead of guessing. `os_proc_available_memory()` inside
-the provider tells you what jetsam will allow right now. Sample it
+`os_proc_available_memory()` inside
+the provider reports what jetsam allows right now. Sample it
 next to traffic snapshots in beta builds. When a drop correlates with
-near-zero headroom instead of a stall, you have a memory kill, not a
+near-zero headroom instead of a stall, it is a memory kill, not a
 network failure. The fix is footprint, not reconnect logic.
 
 Keep logging out of memory. Use a file sink with a serial queue (05).
@@ -194,9 +183,9 @@ zero-byte substitute. That is the file you budget for.
 
 ## Geo routing in the provider
 
-Geo routing means rules referencing `geosite:`/`geoip:`, plus the `.dat`
-files resolving them, plus `xray.location.asset` pointing at the files.
-The stages split across processes on purpose:
+Geo routing needs rules referencing `geosite:`/`geoip:`, the `.dat`
+files resolving them, and `xray.location.asset` pointing at the files.
+Stages split across processes:
 
 ```swift
 // APP PROCESS, at subscription refresh. Gigabytes available, no rush.
@@ -225,21 +214,21 @@ Four rules that make it correct:
 
 1. Sniffing is required in TUN mode. Packets arrive as raw IPs, while
    `geosite:` matches *domains*. Without SNI sniffing the engine never
-   learns the domain and geosite rules silently match nothing. Always
+   learns the domain and geosite rules match nothing. Always
    set `a.sniffing = Xray.shared.sniffing()` (or inherit it per-entry)
    when any domain/geosite rule exists. Proxy mode gets this from the
    inbound handshake. TUN mode does not.
 2. `domainStrategy` decides how strictly domains match. `.asIs` matches
    only what sniffing/DNS recovered. `.ipIfNonMatch` falls back to IP
-   (geoip) rules when no domain is known. It is the forgiving default
+   (geoip) rules when no domain is known. It is the default
    for TUN. Set it on `routing()` deliberately.
 3. Stage files instead of bundling them. Ship no `.dat` in the
    provider. Copy only referenced ones into the group container. A
-   config update that drops the last `geosite:` rule should delete the
+   config update that drops the last `geosite:` rule deletes the
    file. Stale files keep consuming memory.
-4. Missing files fail fast, by design. If the provider launches a
+4. Missing files fail fast. If the provider launches a
    geo-referencing config with no files at the env path, `build` throws
-   `.geoAssets` naming the file. Catch it and tell the user to open the
+   `.geoAssets` naming the file. Tell the user to open the
    main app (which re-runs `ensureAssets`) instead of retrying a launch
    that cannot succeed.
 
@@ -267,5 +256,4 @@ try manager.connection.startVPNTunnel()
 
 `setTunnelNetworkSettings` before launch, `deadline:` on every start,
 `preflightIssues` before every launch, `watchdog` after every launch.
-These four habits separate a provider that works from one that
-mysteriously drops. Reconnect logic lives in `09-stay-connected.md`.
+Reconnect logic is in `09-stay-connected.md`.

@@ -1,79 +1,55 @@
 import Foundation
 
-// App-facing session over the engine: owns one launch lifecycle, assembles
-// configurations from JSON or share links, and offers the hooks integrators
-// always end up needing (inspect-before-run, last-minute tweaks, log sink).
-// The static `Xray` API is the thin binding underneath; this is the layer a
-// VPN app holds onto.
+// App-facing session: owns one launch lifecycle, assembles configurations
+// from JSON or share links, and exposes inspect, transform, and log hooks.
 
-/// Knobs for `build` and `start`. Everything defaults to plain proxy
-/// mode, so `session.start(.json(text))` behaves exactly as before.
+/// Options for `build` and `start`. Defaults to proxy mode.
 public struct XraySessionOptions {
-    /// XraySniffing injected into inbounds that lack their own settings.
+    /// XraySniffing applied to inbounds without their own settings.
     public var sniffing: XraySniffing?
 
-    /// Last-minute document patch, applied after everything else.
+    /// Document patch applied after everything else.
     public var transform: ((inout XrayJSONObject) -> Void)?
 
-    /// A complete routing section, written verbatim. Replaces any
-    /// routing section already in the document.
+    /// A complete routing section, written verbatim. Replaces any existing one.
     public var routing: XrayRouting?
 
-    /// Username + password guarding the local SOCKS entry points.
-    /// Only SOCKS inbounds are touched; other inbound types pass
-    /// through unchanged.
+    /// Username and password guarding local SOCKS inbounds. Other inbound
+    /// types pass through unchanged.
     public var credentials: XrayCredentials?
 
-    /// Device-wide capture through the engine's own TUN inbound (see
-    /// `XrayTunEntry` and the TUN section in the README). Assembling
-    /// appends a `protocol: tun` inbound and, when the entry carries
-    /// a file descriptor, merges `xray.tun.fd` into the document's
-    /// `env`. Nil means proxy mode: no TUN inbound, no `env` key.
-    /// Launch the result where the interface lives, inside the
-    /// NetworkExtension on iOS, in the app on macOS.
+    /// Device-wide capture through the engine TUN inbound. Appends a tun
+    /// inbound and merges xray.tun.fd into env. Nil means proxy mode.
+    /// Launch where the interface lives: NetworkExtension on iOS, app on macOS.
     public var tun: XrayTunEntry?
 
-    /// Extra document environment entries, merged into `env` before
-    /// the TUN descriptor is applied. The engine turns `env` into
-    /// its own process environment at launch. It is the documented carrier
-    /// for `xray.location.asset` (geo database lookup directory),
-    /// `xray.location.cert`, and similar engine settings. Keys here
-    /// never overwrite ones already in the document.
+    /// Extra env entries merged into `env` before the TUN descriptor.
+    /// Existing document keys win.
     public var environment: [String: String]?
 
-    /// Per-outbound health probing: writes the `observatory` section
-    /// the engine needs, and feeds `XrayTrafficSnapshot.observatory` when
-    /// `metricsPort` is also set. The engine probes every outbound
-    /// whose tag matches a `subjectSelector` prefix through the
-    /// network, so a short interval costs live requests. Nil means
-    /// no probing.
+    /// Per-outbound health probing. Writes the `observatory` section and
+    /// requires `metricsPort` to publish results. Each matching outbound is
+    /// probed, so short intervals cost live traffic. Nil disables probing.
     public var observatory: XrayObservatory?
 
-    /// Whether assembling checks that geo databases referenced by the
-    /// routing (`geosite:`) or dns (`geosite:` / `geoip:`) sections
-    /// actually exist next to the engine, before anything launches.
-    /// The engine only complains at traffic time otherwise. Rules
-    /// naming plain domains or IPs never trigger it. Default true.
+    /// Whether build verifies that `geosite:`/`geoip:` references resolve
+    /// to files before launch. Plain domains and IPs never trigger it.
+    /// Default true.
     public var geoCheck: Bool
 
-    /// A dns section, written verbatim. Replaces any dns section
-    /// already in the document.
+    /// A dns section, written verbatim. Replaces any existing one.
     public var dns: XrayDNS?
 
     /// XrayFakeDNS pools, written verbatim as the `fakedns` array.
-    /// Replaces any fakedns section already in the document.
+    /// Replaces any existing one.
     public var fakeDNS: [XrayFakeDNS]?
 
-    /// A log section, written verbatim. Replaces any log section
-    /// already in the document.
+    /// A log section, written verbatim. Replaces any existing one.
     public var log: XrayLog?
 
-    /// XrayMetrics endpoint port. When set, the build adds a XrayMetrics
-    /// listener on 127.0.0.1:`metricsPort`, an empty `stats` section,
-    /// and the four `policy.system` stats switches, everything
-    /// `XrayTrafficMonitor` needs to read live counters. Replaces any
-    /// metrics section already in the document; existing policy keys
-    /// are kept, the stats switches are turned on alongside them.
+    /// Metrics endpoint port. Adds a metrics listener on 127.0.0.1:port
+    /// plus empty `stats` and system stat switches. Replaces any metrics
+    /// section; existing policy keys are kept.
     public var metricsPort: Int?
 
     internal init(
@@ -105,23 +81,17 @@ public struct XraySessionOptions {
     }
 }
 
-/// Which engine-written log file to tail (see `recentEngineLogs`).
+/// Engine log file selected by `recentEngineLogs`.
 public enum XrayEngineLogKind {
     case access
     case error
 }
 
-/// One launch lifecycle. Hold onto an instance for as long as its engine
-/// should live; stopping is explicit through `stop()`. Confine each
-/// session to a single serial context: the engine calls underneath are
-/// serialized, but interleaving two sessions' start/stop sequences from
-/// different threads is a logic race this type does not referee.
-/// Sessions are ownership handles, not isolated engines. Only one
-/// instance runs per process, a new start replaces the old one, and a
-/// superseded session's late-arriving success stamps nothing (its
-/// generation lost). The async `logger` you hand to `newSession` runs
-/// uncaptured from any lock, so it must be thread-safe itself when the
-/// session is touched from several threads.
+/// One launch lifecycle. Hold while the engine should live; stopping is
+/// explicit through `stop()`. Confine each session to one serial context.
+/// Only one instance runs per process: a new start replaces the old one,
+/// and a superseded start stamps nothing. The `logger` runs uncaptured
+/// and must be thread-safe.
 ///
 /// ```swift
 /// let session = Xray.shared.newSession { print("[xray]", $0) }
@@ -131,35 +101,23 @@ public enum XrayEngineLogKind {
 /// ))
 /// ```
 public final class XraySession: @unchecked Sendable {
-    // Mutable state lives behind `stateLock`; the bridge calls underneath
-    // are serialized by the transport lane. `@unchecked` is the honest
-    // marking: `logger` runs on the caller's thread by design, so keep
-    // each session on one serial context. Interleaving two sessions'
-    // start/stop sequences from different threads is a logic race no
-    // lock can referee.
+    // Mutable state behind `stateLock`; bridge calls are serialized by the
+    // transport lane. Keep each session on one serial context.
     private let stateLock = NSLock()
     private var _logger: ((String) -> Void)?
     private var _entries: [String] = []
     private var _connectedSince: Date?
     private var _accessLogPath: String?
     private var _errorLogPath: String?
-    /// Launch epoch: every start attempt and every stop bumps it, so a
-    /// timed-out start's compensating stop can tell a stale timeout
-    /// from the current instance and never kill a newer launch.
+    /// Launch epoch: every start and stop bumps it, so a timed-out start
+    /// never stops a newer launch.
     private var _generation: Int = 0
-    /// Process-wide launch epoch shared by every session. Sessions
-    /// multiply (app plus provider, tests, previews) but the engine is
-    /// one global instance, so a cleanup must also prove nothing else
-    /// launched since. The per-session epoch alone can't see across
-    /// sessions. Every start and every stop bumps it alongside the
-    /// session epoch; a compensation only fires when both still match
-    /// what it captured.
+    /// Process-wide launch epoch shared by every session. A cleanup only
+    /// fires when both epochs still match what it captured.
     private static let processLock = NSLock()
     private static var _processGeneration: Int = 0
-    /// Timestamp formatting goes through one shared formatter, and
-    /// `ISO8601DateFormatter` is not thread-safe: log lines arrive from
-    /// user threads, detached cleanups, and concurrent sessions, so
-    /// every format goes through this lock.
+    /// Shared timestamp formatter. Guarded by `stampLock` because
+    /// `ISO8601DateFormatter` is not thread-safe.
     private static let stampLock = NSLock()
     private static let stamp = ISO8601DateFormatter()
     private static func stamped(_ message: String) -> String {
@@ -167,45 +125,37 @@ public final class XraySession: @unchecked Sendable {
         return "\(prefix) \(message)"
     }
 
-    /// Transport for feed fetches. `URLSession.shared` in production;
-    /// tests swap in a stubbed configuration. Set once before the first
-    /// fetch. Access is lock-guarded, but swapping it mid-fetch races
-    /// the in-flight request, so treat it as set-once configuration.
+    /// Transport for feed fetches. Set once before the first fetch;
+    /// swapping it mid-fetch races the in-flight request.
     internal var urlSession: URLSession {
         get { stateLock.withLock { _urlSession } }
         set { stateLock.withLock { _urlSession = newValue } }
     }
     private var _urlSession: URLSession = .shared
 
-    /// Test seam for the deadline start: replaces the bridge launch so
-    /// the timeout path is deterministic (a hanging closure plus a
-    /// short deadline). Same set-once discipline as `urlSession`.
+    /// Test seam for the deadline start. Same set-once discipline as
+    /// `urlSession`.
     internal var launchOverride: (@Sendable (String) throws -> Void)? {
         get { stateLock.withLock { _launchOverride } }
         set { stateLock.withLock { _launchOverride = newValue } }
     }
     private var _launchOverride: (@Sendable (String) throws -> Void)?
 
-    /// Receives lifecycle notes: what is launching, the byte count of the
-    /// final JSON, engine answers. Set at init or any time after. Every
-    /// note is also kept in the `recentLogs` ring buffer.
+    /// Receives lifecycle notes. Every note is also kept in `recentLogs`.
     public var logger: ((String) -> Void)? {
         get { stateLock.withLock { _logger } }
         set { stateLock.withLock { _logger = newValue } }
     }
 
-    /// When the running instance came up, if one did. Nil before the
-    /// first start and after every stop. The engine exposes no clock of
-    /// its own, so this stamp is the uptime anchor. Pair it with traffic
-    /// totals, which reset on every launch.
+    /// When the running instance came up, if one did. Nil before the first
+    /// start and after every stop.
     public var connectedSince: Date? {
         stateLock.withLock { _connectedSince }
     }
 
-    /// This session's data usage: outbound-side upload/download totals
-    /// fed from a `XrayTrafficMonitor` poll loop via `advance`. Reset on
-    /// every successful start, kept across `stop` so the disconnect
-    /// report survives. The reference is stable, so hold it once:
+    /// Outbound-side upload/download totals, fed from a
+    /// `XrayTrafficMonitor` poll loop via `advance`. Reset on every
+    /// successful start, kept across `stop`. The reference is stable.
     ///
     /// ```swift
     /// let monitor = try engine.trafficMonitor(port: 10085)
@@ -228,15 +178,11 @@ public final class XraySession: @unchecked Sendable {
 
     // MARK: - XrayAssembly (no launch)
 
-    /// Assembles everything `start` would launch: conversion, environment,
-    /// the tun inbound when set, the observatory section when set,
-    /// sniffing, dns, fakedns, log, metrics, routing, credentials, then
-    /// `transform` last so it can overrule anything, and finally the geo
-    /// asset check. Use the result to inspect, persist, or diff
-    /// before committing to a launch.
+    /// Assembles everything `start` would launch, applying `transform`
+    /// last and the geo asset check after it. Use the result to inspect
+    /// before launching.
     ///
-    /// The transform works on a typed tree (`XrayJSONObject`), so there
-    /// is nothing to cast:
+    /// The transform works on a typed tree (`XrayJSONObject`).
     ///
     /// ```swift
     /// try session.build(.shareLinks(text), options: Xray.shared.options(
@@ -278,8 +224,7 @@ public final class XraySession: @unchecked Sendable {
         if let tun = options.tun {
             var inbounds = dict["inbounds"]?.arrayValue ?? []
             let replacement = XrayJSONValue.object(tun.wireObject)
-            // Idempotent: re-applying the same options must not duplicate
-            // the inbound. Replace the entry with the same tag when present.
+            // Re-applying the same options replaces the entry with the same tag.
             if let index = inbounds.firstIndex(where: {
                 guard case .object(let entry) = $0 else { return false }
                 return entry["tag"]?.stringValue == tun.tag
@@ -354,10 +299,8 @@ public final class XraySession: @unchecked Sendable {
                 proxyTag = Self.firstOutboundTag(in: dict) ?? "proxy"
             }
             dict["routing"] = .object(routing.wireObject(proxyTag: proxyTag))
-            // A custom tag the document never defines fails at runtime,
-            // not at build, and the transform below can still add the
-            // outbound, so this warns instead of throwing. Forward
-            // references by design, typos by accident: read the line.
+            // Warns instead of throwing: the transform below can still add
+            // the missing outbound.
             if case .object(let assembled) = dict["routing"],
                case .array(let rules) = assembled["rules"] {
                 var defined: Set<String> = ["direct", "block", "dns-out"]
@@ -377,34 +320,23 @@ public final class XraySession: @unchecked Sendable {
                     }
                 }
             }
-            // A match-all sitting above `final` starves it: every routed
-            // connection is already claimed, so the final silently never
-            // fires. Flag it. The problem is ordering, not engine behavior.
-            // One is
-            // enough: a single match-all above `final` already claims
-            // everything the final would have caught.
+            // A match-all above `final` claims every connection, so `final`
+            // never fires. Flag it.
             let matchAll = routing.rules.filter { $0.isMatchAll }
             if routing.final != nil && !matchAll.isEmpty {
                 log("routing has \(matchAll.count) match-all rule(s) above `final`: they claim every connection, so the final never fires — move them below or narrow them")
             }
         }
         options.transform?(&dict)
-        // Credentials run after the transform, so SOCKS inbounds the
-        // transform adds are guarded too. Guarding before it left
-        // exactly those open while claiming the configuration guarded.
+        // Credentials run after the transform, so transform-added SOCKS
+        // inbounds are guarded too.
         try Self.applyCredentials(options.credentials, to: &dict)
-        // The relay route is checked after the transform runs, so relays
-        // the transform adds are covered too, and standard outbounds are
-        // backfilled after that, so a referenced `dns-out` always exists.
-        // The check is idempotent, so an explicit route for the tag wins.
+        // Relay route and standard outbounds run after the transform for
+        // the same reason. Explicit routes win.
         Self.ensureDNSRelayRoute(in: &dict)
         Self.ensureStandardOutbounds(in: &dict)
-        // Re-derived after the transform: it can add an `observatory`
-        // section (or delete the metrics one) that the pre-transform
-        // check above never saw. Probe answers publish on the metrics
-        // endpoint, so an observatory without it reads empty forever.
-        // The document's own metrics section counts. This is about
-        // presence, not about who wrote it.
+        // Re-derived after the transform, which can add `observatory` or
+        // delete `metrics`.
         if dict["observatory"] != nil && dict["metrics"] == nil {
             throw XrayError.invalidInput(
                 "observatory is set but the document has no metrics section: probe answers are published on the metrics endpoint, so set metricsPort to read them"
@@ -429,11 +361,8 @@ public final class XraySession: @unchecked Sendable {
         if options.geoCheck {
             try Self.checkGeoAssets(in: dict)
         }
-        // Backstop for tun documents the options above did not author:
-        // a `tun` inbound from the source text or the transform with no
-        // descriptor named gets an explicitly empty `xray.tun.fd`, so the
-        // launch overwrites the descriptor an earlier TUN session left in
-        // the engine's cached copy. See `XrayTunEntry.ensureEnvFD`.
+        // Backstop for tun documents from source text or the transform:
+        // name an explicitly empty `xray.tun.fd`.
         XrayTunEntry.ensureEnvFD(in: &dict)
         let text = try EngineTransport.serialize(.object(dict))
         log("assembled configuration (\(text.utf8.count) bytes)")
@@ -451,13 +380,9 @@ public final class XraySession: @unchecked Sendable {
         try start(try build(source, options: options))
     }
 
-    /// Launches an assembled configuration. Blocks until the engine is
-    /// up, so prefer a background task (or the async variant) from UI code.
-    /// Starting again while an instance runs replaces it: a live
-    /// instance is stopped first, so the launch never fails with an
-    /// already-running refusal. The log section's file paths are adopted
-    /// only when the launch succeeds, so engine-file tailing follows
-    /// this run. A failed launch keeps the previous run's tail.
+    /// Launches an assembled configuration. Blocks until up; prefer a
+    /// background task from UI code. Replaces a running instance first.
+    /// Log paths are adopted only on success.
     public func start(_ config: XrayConfig) throws {
         let json = prepareDirectJSON(config.json)
         try replaceRunningInstance()
@@ -478,22 +403,15 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Launches an assembled configuration with options (environment,
-    /// metrics port, geo gate). Same replace-first, adopt-on-success
-    /// semantics as `start(_:)`. This is the form the rebuild recipe
-    /// holds onto: the config plus the options it launched with.
+    /// Launches an assembled configuration with options. Same
+    /// replace-first, adopt-on-success semantics as `start(_:)`.
     public func start(_ config: XrayConfig, options: XraySessionOptions? = nil) throws {
         try start(.json(config.json), options: options)
     }
 
-    /// Launches JSON text exactly as given: no conversion, no sniffing,
-    /// no transform. For fully pre-built configs you control end to end.
-    /// One exception: a `tun` inbound with no descriptor named gets an
-    /// explicitly empty `xray.tun.fd`, the same backstop `build` applies,
-    /// so the launch cannot inherit a stale descriptor from the engine's
-    /// cached copy. The log section's file paths are adopted only on
-    /// success, so `recentEngineLogs` tails this run, never a failed
-    /// attempt. Starting again replaces a running instance first.
+    /// Launches JSON text as given: no conversion, sniffing, or transform.
+    /// A `tun` inbound with no descriptor gets an explicitly empty
+    /// `xray.tun.fd`. Log paths are adopted only on success.
     public func start(rawJSON json: String) throws {
         let prepared = prepareDirectJSON(json)
         try replaceRunningInstance()
@@ -523,10 +441,8 @@ public final class XraySession: @unchecked Sendable {
         try start(rawJSON: json)
     }
 
-    /// Assembles with `options` and validates the result, so you check
-    /// exactly what would launch. The check runs inside the engine, so
-    /// it needs the engine stopped. While running, validate the
-    /// structure offline with `XrayConfig.validateOffline()` instead.
+    /// Assembles with `options` and validates the result. Requires the
+    /// engine stopped; while running, use `XrayConfig.validateOffline()`.
     public func validate(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -534,25 +450,18 @@ public final class XraySession: @unchecked Sendable {
         try build(source, options: options).validate()
     }
 
-    /// Stops this process's running engine instance. Safe when idle: the
-    /// engine still answers with success. The stop invalidates any
-    /// timed-out start still settling in the background, so its
-    /// compensating cleanup stands down instead of racing you. Same for
-    /// a stop racing an unsettled launch on another task: the call
-    /// below always wins the lane, so stop first, then confirm with
-    /// `isRunning()`. No generation guard can make a
-    /// stop wait for a launch still in flight.
+    /// Stops this process's running engine instance. Safe when idle. The
+    /// stop invalidates any timed-out start still settling, so its cleanup
+    /// stands down. Stop first, then confirm with `isRunning()`; no guard
+    /// makes a stop wait for a launch still in flight.
     public func stop() throws {
         _ = nextGeneration()
         log("stopping engine")
         do {
             try LifecycleCalls.stop()
         } catch {
-            // The engine state is uncertain now, but an uptime anchor
-            // pointing at a possibly-dead engine is the worse lie: it
-            // claims health and suppresses reconnects. Clear the stamp
-            // (log paths survive for forensics) and rethrow, so the
-            // caller knows the instance may still be running.
+            // Engine state is uncertain: clear the stamp and rethrow, so the
+            // caller knows the instance may still run.
             markStopped()
             log("engine stop failed: \(error)")
             throw error
@@ -561,15 +470,12 @@ public final class XraySession: @unchecked Sendable {
         log("engine stopped")
     }
 
-    /// Whether an engine instance started earlier in this process is
-    /// running.
+    /// Whether an engine instance started in this process is running.
     public func isRunning() throws -> Bool {
         return try LifecycleCalls.isRunning()
     }
 
-    /// Bumps the session launch epoch (and the process epoch with it)
-    /// and returns the new session generation. Every start path calls
-    /// this; every guarded stamp compares against the captured value.
+    /// Bumps both epochs and returns the new session generation.
     private func nextGeneration() -> Int {
         let session = stateLock.withLock {
             _generation += 1
@@ -579,20 +485,13 @@ public final class XraySession: @unchecked Sendable {
         return session
     }
 
-    /// The current launch epoch, for guarding post-launch stamps: a
-    /// launch that resolves after a newer start or a stop must not
-    /// stamp `connectedSince` or adopt log paths for an instance that
-    /// is no longer current. Cross-session staleness is checked
-    /// separately against the process epoch below.
+    /// Current session epoch for guarding post-launch stamps.
     private func currentGeneration() -> Int {
         stateLock.withLock { _generation }
     }
 
-    /// Bumps the process-wide launch epoch and returns the new value.
-    /// Sessions multiply (app plus provider, tests, previews) but the
-    /// engine is one global instance, so a cleanup must also prove
-    /// nothing else launched since. Lock order is always stateLock
-    /// before processLock, never the reverse.
+    /// Bumps the process-wide epoch and returns the new value. Lock order
+    /// is always stateLock before processLock, never the reverse.
     private static func claimProcessGeneration() -> Int {
         processLock.withLock {
             _processGeneration += 1
@@ -600,31 +499,19 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// The current process-wide epoch, read under its lock.
     private static func currentProcessGeneration() -> Int {
         processLock.withLock { _processGeneration }
     }
 
-    /// Decodes launch JSON back to its document, for post-launch
-    /// adoption. Documents come out of `build`, so this only fails on
-    /// programmer error. Nil means skip adoption, never throw. Falls
-    /// back to a comment-stripped decode: the engine's loader accepts
-    /// `//` and `/* */` comments, so a commented document the engine
-    /// launches must clear stale fds and adopt log paths too. A
-    /// strict-only decode would silently skip both. Shared with
-    /// preflight, so a commented document passes the check the launch
-    /// itself would pass.
+    /// Decodes launch JSON for post-launch adoption. Nil means skip
+    /// adoption, never throw. Accepts `//` and `/* */` comments like the
+    /// engine loader does.
     private func documentDict(from json: String) -> XrayJSONObject? {
         Self.tolerantDict(from: json)
     }
 
-    /// Prepares a final document for a direct launch (no `build` runs on
-    /// the `XrayConfig`/`rawJSON` paths): applies the tun-fd backstop so
-    /// a hand-written tun document without `env` cannot inherit a stale
-    /// descriptor from the engine's cached copy. Returns the input
-    /// byte-identical when no tun inbound is present or a descriptor is
-    /// already named; only the missing-key case re-serializes. Internal
-    /// for the backstop tests.
+    /// Applies the tun-fd backstop to a direct launch document. Returns
+    /// the input byte-identical unless a `tun` inbound lacks a descriptor.
     internal func prepareDirectJSON(_ json: String) -> String {
         guard let dict = Self.tolerantDict(from: json),
               XrayTunEntry.missingEnvFD(in: dict) else { return json }
@@ -633,8 +520,7 @@ public final class XraySession: @unchecked Sendable {
         return (try? EngineTransport.serialize(.object(fixed))) ?? json
     }
 
-    /// Strict decode first, comment-stripped fallback second, the one
-    /// tolerant reader every launch-path scan uses.
+    /// Strict decode first, comment-stripped fallback second.
     internal static func tolerantDict(from json: String) -> XrayJSONObject? {
         let data = Data(json.utf8)
         if let decoded = try? JSONDecoder().decode(XrayJSONValue.self, from: data),
@@ -645,11 +531,8 @@ public final class XraySession: @unchecked Sendable {
         return dict
     }
 
-    /// Removes `//` line and `/* */` block comments outside string
-    /// literals, mirroring what the engine's loader accepts. Escaped
-    /// quotes inside strings are honored, so a `//` inside a value
-    /// survives. Returns nil when quotes never close. Garbage in,
-    /// no decode attempted.
+    /// Removes `//` and `/* */` comments outside string literals.
+    /// Returns nil when quotes never close.
     private static func strippingJSONComments(_ json: String) -> String? {
         var out = ""
         out.reserveCapacity(json.count)
@@ -712,11 +595,8 @@ public final class XraySession: @unchecked Sendable {
         return out
     }
 
-    /// An asset directory named inside a JSON feed's own `env`, if any.
-    /// A feed that pins its geodata in its own `env` JSON carries that
-    /// directory with it. It applies only when neither the caller options
-    /// nor an explicit asset directory already named one. Takes the once-decoded
-    /// feed (nil for a raw link feed, which carries no `env`).
+    /// Asset directory named in a JSON feed's own `env`, if any. Applies
+    /// only when neither caller options nor an explicit directory named one.
     internal static func feedEnvAsset(in feed: XrayJSONObject?) -> String? {
         guard case .object(let env) = feed?["env"] else { return nil }
         if let dir = env["xray.location.asset"]?.stringValue, !dir.isEmpty { return dir }
@@ -724,33 +604,21 @@ public final class XraySession: @unchecked Sendable {
         return nil
     }
 
-    /// Host plus path without query or fragment for error text:
-    /// subscription URLs normally carry the account token, and error
-    /// text lands in app logs, crash reports, and support screenshots.
-    /// The fetch log line already prints the host only.
+    /// Host plus path without query or fragment for error text. Subscription
+    /// URLs can carry tokens, and error text lands in logs and reports.
     internal static func redactedURL(_ url: URL) -> String {
         let shown = (url.host ?? "") + url.path
         return shown.isEmpty ? "subscription" : shown
     }
 
-    /// Clears a stale TUN descriptor from the process before launching
-    /// a document that carries a TUN inbound but no descriptor of its
-    /// own: the engine applies document `env` into its process at start
-    /// and never unsets, so a descriptor left by an earlier TUN session
-    /// would hijack this launch into reading a dead fd. Runs at launch,
-    /// never at build. Inspecting a document must not touch process
-    /// state. Swift never installs these variables itself, so anything
-    /// found in the process is engine residue by definition: the
-    /// document is the only carrier the launch honors, and a process
-    /// value with no document counterpart is always cleared, never
-    /// inherited.
+    /// Clears a stale TUN descriptor from the process before launching a
+    /// document with a TUN inbound but no descriptor of its own. Runs at
+    /// launch, never at build.
     private func clearStaleTunDescriptorIfNeeded(for dict: XrayJSONObject) {
         guard case .array(let inbounds) = dict["inbounds"],
               inbounds.contains(where: { $0.objectValue?["protocol"]?.stringValue == "tun" }) else { return }
         let env = dict["env"]?.objectValue ?? [:]
-        // Empty strings count as missing, same rule as preflight,
-        // and so do non-string values, which preflight already flags
-        // as a construction bug rather than a descriptor.
+        // Empty strings and non-string values count as missing.
         let carriesFD = [env["xray.tun.fd"], env["XRAY_TUN_FD"]].contains {
             $0?.stringValue?.isEmpty == false
         }
@@ -759,21 +627,14 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// `Task.sleep(for:)` needs iOS 16; the nanosecond form is available on
-    /// every supported OS version (floor iOS 15). Clamped: a negative
-    /// deadline becomes zero, an absurd one saturates instead of
-    /// trapping the `UInt64` conversion.
+    /// Clamped to zero at the low end; saturates instead of trapping.
     private static func nanoseconds(_ seconds: TimeInterval) -> UInt64 {
         UInt64(min(max(seconds, 0), 1e9) * 1_000_000_000)
     }
 
-    /// Races an operation against a wall-clock budget: whichever finishes
-    /// first wins, the loser is cancelled, and the group scope waits for
-    /// both before returning. The timer's throw is the budget error; the
-    /// operation's own failure passes through untouched when it loses
-    /// honestly. Used where an idle timeout is not enough: an idle timer
-    /// restarts on every byte, so a dripping server holds the call
-    /// forever. The overall budget does not restart.
+    /// Races an operation against a wall-clock budget. The timer throw is
+    /// the budget error; the operation failure passes through untouched.
+    /// The budget does not restart per byte.
     private static func withBudget<T>(
         seconds: TimeInterval,
         timeout: @autoclosure @escaping () -> Error,
@@ -793,10 +654,8 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// First-wins latch for the deadline race below. Two detached tasks
-    /// (the timer, the launch waiter) share one continuation, and
-    /// continuations trap on a second resume. The gate lets exactly one
-    /// side through. Lock-disciplined like the rest of this type.
+    /// First-wins latch for the deadline race. Lets exactly one side
+    /// resume the shared continuation.
     private final class StartRaceGate: @unchecked Sendable {
         private let lock = NSLock()
         private var settled = false
@@ -810,15 +669,8 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Stops the instance left behind by a timed-out or cancelled start,
-    /// but only when nothing newer began since, on this session or any
-    /// other. A follow-up start or stop on this session bumps the
-    /// session epoch; a start on another session bumps the process
-    /// epoch; either way a stale compensation stands down instead of
-    /// killing the current instance. The epoch is claimed (bumped) under
-    /// the locks before stopping, so two racing compensations can't
-    /// both fire: the second sees the claim and stands down. Best
-    /// effort: errors are swallowed, success is logged.
+    /// Stops the instance left by a timed-out or cancelled start, but only
+    /// when nothing newer began since. Best effort: errors are swallowed.
     private func stopIfCurrent(generation: Int, process: Int) {
         let proceed = stateLock.withLock { _generation == generation }
             && Self.processLock.withLock {
@@ -830,14 +682,9 @@ public final class XraySession: @unchecked Sendable {
         try? stop()
     }
 
-    /// Parks the settle-first cleanup for a timed-out or cancelled deadline
-    /// start: waits for the waiter to finish whatever step it is in, then
-    /// stops what it launched, but only when nothing newer began since, on
-    /// this session or any other. The waiter handle is read under the box
-    /// lock and awaited outside it; the epochs are read after it settles.
-    /// A waiter that failed in build or replace never launched, so the
-    /// guard below stands down. When the session itself is already gone,
-    /// the process-wide fallback reaps instead of leaking the orphan.
+    /// Parks settle-first cleanup for a timed-out or cancelled deadline
+    /// start: waits for the waiter to settle, then stops what it launched
+    /// only when nothing newer began since.
     private func parkCompensatingStop(_ box: DeadlineRaceBox) {
         Task.detached { [weak self, box] in
             let waiter: Task<Void, Never>? = box.lock.withLock { box.waiter }
@@ -854,24 +701,14 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Every start replaces: the engine holds one instance per process
-    /// and launching over a live one throws, so a running instance is
-    /// stopped first. Safe to call idle. The stop is skipped when
-    /// nothing runs.
+    /// Every start replaces: stops a running instance first. Safe when idle.
     private func replaceRunningInstance() throws {
         let running: Bool
         do {
             running = try LifecycleCalls.isRunning()
         } catch {
-            // Never launch blind silently: if the probe itself failed,
-            // log it and clear the stamp. The stop
-            // inside `replaceRunningInstance` normally clears
-            // it, and that stop never ran here, so without this an old
-            // `connectedSince` would survive into a launch whose
-            // engine state is unknown. The launch still proceeds: a
-            // live engine answers the launch with a refusal the caller
-            // can act on (stop, then retry), which beats deadlocking
-            // every start on a broken probe.
+            // Probe failed: clear the stamp and launch anyway. A live engine
+            // answers the launch with a refusal the caller can act on.
             markStopped()
             log("engine state probe failed (\(error)); launching without knowing whether an instance runs")
             return
@@ -881,10 +718,7 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Async variant of `replaceRunningInstance`: same replace-first
-    /// semantics, but the probe and the stop suspend instead of parking
-    /// a cooperative-pool thread in the lane. Async start paths use this;
-    /// sync paths keep the blocking variant.
+    /// Async variant of `replaceRunningInstance` with the same semantics.
     private func replaceRunningInstanceAsync() async throws {
         let running: Bool
         do {
@@ -899,8 +733,7 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Async variant of `stop()`: same epoch bump and stamps, but the
-    /// lane wait suspends. See `replaceRunningInstanceAsync`.
+    /// Async variant of `stop()` with the same semantics.
     private func stopAsync() async throws {
         _ = nextGeneration()
         log("stopping engine")
@@ -917,12 +750,8 @@ public final class XraySession: @unchecked Sendable {
 
     // MARK: - Async conveniences
 
-    /// Assembles on the caller with `options` (build runs synchronously,
-    /// like the sync variant), then replaces and launches without
-    /// blocking: the lane waits suspend instead of parking a thread.
-    /// Logging still runs on the caller's executor around the handoff.
-    /// Starting again replaces a running instance first, like the sync
-    /// variant.
+    /// Assembles on the caller, then replaces and launches without
+    /// blocking. Starting again replaces a running instance first.
     public func start(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -946,10 +775,8 @@ public final class XraySession: @unchecked Sendable {
         do {
             try await withTaskCancellationHandler {
                 try await launchTask.value
-                // Awaiting a detached task is not a cancellation point:
-                // without this a cancel during the launch would be
-                // ignored and the call would stamp `connectedSince` as if
-                // nothing happened.
+                // A detached task is not a cancellation point: check explicitly
+                // so a cancel during launch does not stamp `connectedSince`.
                 try Task.checkCancellation()
             } onCancel: {
                 Task.detached { [weak self] in
@@ -958,15 +785,8 @@ public final class XraySession: @unchecked Sendable {
                 }
             }
         } catch is CancellationError {
-            // The detached launch doesn't inherit cancellation, so it
-            // may still be settling: park a generation-guarded cleanup
-            // that waits for the orphan to settle first, then stops it.
-            // Stopping before the launch reaches the lane would let the
-            // orphan land after us and run forever. A launch that
-            // already failed needs no cleanup. The guards stand down on
-            // their own, so only cancellation reaps. The `onCancel`
-            // above already parked one; `stopIfCurrent` is epoch-guarded
-            // so a second park stands down harmlessly.
+            // The detached launch ignores cancellation, so park a
+            // generation-guarded cleanup and rethrow.
             Task.detached { [weak self] in
                 _ = try? await launchTask.value
                 self?.stopIfCurrent(generation: generation, process: process)
@@ -982,46 +802,30 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Box holding the deadline race's shared state: the timer and the
-    /// launch waiter are created on one executor and cancelled from the
-    /// cancellation handler on another, and the continuation is resumed
-    /// exactly once from whichever side settles first. The waiter also
-    /// records the attempt's epochs and launched document here once its
-    /// replace-stop has run, so the timer cleanup and the caller's stamp
-    /// both read the same values.
+    /// Shared state for the deadline race. The waiter records epochs and
+    /// launched JSON here once its replace-stop has run.
     private final class DeadlineRaceBox: @unchecked Sendable {
         let lock = NSLock()
         var timer: Task<Void, Never>?
         var waiter: Task<Void, Never>?
         var continuation: CheckedContinuation<Void, Error>?
-        /// Set by `onCancel` when the task is cancelled before or during
-        /// the race. The body re-checks it after installing the
-        /// continuation so a pre-cancelled call resumes at once instead
-        /// of hanging past its deadline.
+        /// Set by `onCancel`. Re-checked after installing the continuation
+        /// so a pre-cancelled call resumes at once.
         var cancelled = false
-        /// The launch's own failure, when it lost the race to the
-        /// timer: surfacing the engine's complaint beats reporting a
-        /// generic timeout for a launch that had already failed.
+        /// Launch failure when it lost the race to the timer. Reported in
+        /// place of the generic timeout.
         var launchError: Error?
-        /// Epochs captured by the waiter after its replace-stop, before
-        /// the launch. Nil until then: a timer that wins before this
-        /// point waits for the waiter to settle and reads them after.
+        /// Epochs captured after replace-stop, before launch. Nil until then.
         var attemptGeneration: Int?
         var attemptProcess: Int?
-        /// Whether the waiter reached the launch step. A build or replace
-        /// failure means nothing was launched, so the cleanup stands down.
+        /// Whether the waiter reached launch. Cleanup stands down otherwise.
         var didAttemptLaunch = false
-        /// The launched document's JSON, for the caller's log-path
-        /// adoption on success.
+        /// Launched JSON, for log-path adoption on success.
         var launchedJSON: String?
     }
 
-    /// Process-wide compensating stop for an orphaned launch whose session
-    /// is already gone. The instance path (`stopIfCurrent`) also guards the
-    /// session epoch, but a released session has no epochs left to check:
-    /// no newer start can come from a dead session, so the process epoch
-    /// alone decides. Runs no logger: there is no session to report to.
-    /// Best effort, like the instance path.
+    /// Compensating stop when the session is gone. Guards the process
+    /// epoch only. Best effort.
     private static func compensatedStop(process: Int) {
         let proceed = processLock.withLock {
             guard _processGeneration == process else { return false }
@@ -1032,51 +836,30 @@ public final class XraySession: @unchecked Sendable {
         try? LifecycleCalls.stop()
     }
 
-    /// Starts a source like `start(_:options:)`, but gives up if the
-    /// engine is not up within `deadline` (seconds) and stops the
-    /// half-started instance before throwing. Use from providers, where the system
-    /// kills a start that overstays its time budget. A thrown error is
-    /// recoverable, a watchdog kill is not.
+    /// Starts a source like `start(_:options:)`, but gives up after
+    /// `deadline` seconds and stops the half-started instance. Use from
+    /// providers, where the system kills an overstaying start. Cancelling
+    /// shortens the wait the same way.
     ///
-    /// The whole attempt runs on the waiter detached below (assemble,
-    /// replace-stop, launch) so the timeout can truly abandon it: a
-    /// child task would pin the group until the engine answered, which
-    /// is exactly what the deadline refuses to wait for. The caller only
-    /// parks on the continuation and returns within about `deadline` even
-    /// when the lane is held elsewhere. If the
-    /// deadline wins, the orphaned launch is left to settle and then
-    /// stopped in the background, but only when nothing newer began
-    /// since, so a follow-up start is never killed by a stale timeout.
-    /// `connectedSince` is stamped only when the launch itself
-    /// succeeded, never on the timeout path. Cancelling this call
-    /// shortens the wait the same way: the timer and waiter stop, the
-    /// caller gets `CancellationError` at once, and the same
-    /// settle-first cleanup parks in the background.
+    /// The attempt runs on a detached waiter so the timeout can abandon it.
+    /// The loser is abandoned; a timed-out launch settles and stops in the
+    /// background only when nothing newer began since. `connectedSince` is
+    /// stamped only on launch success, never on timeout.
     public func start(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil,
         deadline: TimeInterval
     ) async throws {
-        // The whole attempt, prelude included, runs on the waiter below
-        // and races the timer: conversion, the replace-stop, the epoch
-        // capture and the launch all count against the deadline, so a lane
-        // held by another call cannot park the caller past its budget.
-        // The caller only parks on the continuation. Race with two
-        // detached tasks and a first-wins gate, deliberately not a task
-        // group. A group waits for every child on exit, so a wedged launch
-        // would wedge this call past the deadline: exactly what the
-        // deadline exists to refuse. The loser is abandoned; a timed-out
-        // launch settles on its own and is stopped in the background, but
-        // only when nothing newer began since.
+        // Conversion, replace-stop, epoch capture, and launch all count
+        // against the deadline. Two detached tasks and a first-wins gate,
+        // not a task group: a group waits for every child on exit.
         let gate = StartRaceGate()
         let box = DeadlineRaceBox()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                // Install the continuation and the racers atomically. When
-                // the task was already cancelled, `onCancel` ran before we
-                // got here: it set `cancelled` but resumed nothing (there
-                // was no continuation yet) and deliberately left the gate
-                // open, so this path still owns the single resume below.
+                // Install the continuation and racers atomically. A cancelled
+                // task leaves the gate open, so this path still owns the
+                // single resume.
                 let wasCancelled: Bool = box.lock.withLock {
                     box.continuation = continuation
                     box.timer = Task.detached { [weak self] in
@@ -1086,16 +869,9 @@ public final class XraySession: @unchecked Sendable {
                             return // The launch won and cancelled us; nothing to do.
                         }
                         gate.settleOnce {
-                            // Settle-first cleanup (see `parkCompensatingStop`):
-                            // wait for the waiter to finish whatever step it
-                            // is in, then stop what it launched, but only
-                            // when nothing newer began since. A build or
-                            // replace failure means nothing launched, so
-                            // there is nothing to stop.
+                            // Settle-first cleanup, then prefer the launch failure
+                            // over the generic timeout.
                             self?.parkCompensatingStop(box)
-                            // Prefer the launch's own failure when it
-                            // already lost: a timed-out call reporting the
-                            // engine's complaint beats a generic timeout.
                             let failure: Error? = box.lock.withLock {
                                 box.continuation = nil
                                 return box.launchError
@@ -1170,25 +946,21 @@ public final class XraySession: @unchecked Sendable {
                 }
             }
         } onCancel: {
-            // Flag first so a pre-install cancel is seen by the body.
-            // Only the side that actually resumes a continuation may
-            // consume the gate; a handler that resumed nothing leaves it
-            // for the body above.
+            // Only the resuming side consumes the gate. A handler that
+            // resumed nothing leaves it for the body.
             let continuation: CheckedContinuation<Void, Error>? = box.lock.withLock {
                 box.cancelled = true
                 box.timer?.cancel()
                 box.waiter?.cancel()
                 box.timer = nil
-                // The waiter handle stays until the waiter itself clears
-                // it: cleanups await it to settle before deciding.
+                // The waiter handle stays until the waiter clears it:
+                // cleanups await it to settle before deciding.
                 let pending = box.continuation
                 box.continuation = nil
                 return pending
             }
-            // A cancelled call refuses to wait for the orphan. Same
-            // settle-first cleanup as the timeout, then out at once.
-            // A post-cancel win still flows through the gate below and
-            // stamps nothing, because the continuation is already gone.
+            // A cancelled call does not wait for the orphan. A post-cancel
+            // win flows through the gate and stamps nothing.
             if let continuation {
                 gate.settleOnce {
                     self.parkCompensatingStop(box)
@@ -1211,10 +983,8 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Launches an assembled configuration under a deadline (seconds):
-    /// the rebuild recipe's resume form, holding the config plus the
-    /// options it launched with. Forwards to
-    /// `start(_:options:deadline:)` over the config's JSON.
+    /// Launches an assembled configuration under a deadline. Forwards to
+    /// `start(_:options:deadline:)` over the config JSON.
     public func start(
         _ config: XrayConfig,
         options: XraySessionOptions? = nil,
@@ -1223,11 +993,8 @@ public final class XraySession: @unchecked Sendable {
         try await start(.json(config.json), options: options, deadline: deadline)
     }
 
-    /// Assembles on the caller, then validates the result without
-    /// blocking it. Only the engine check runs detached, so the
-    /// non-Sendable transform never crosses threads. Like the sync
-    /// variant this needs the engine stopped; use
-    /// `XrayConfig.validateOffline()` while running.
+    /// Assembles on the caller, then validates without blocking. Requires
+    /// the engine stopped; use `XrayConfig.validateOffline()` while running.
     public func validate(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -1237,14 +1004,10 @@ public final class XraySession: @unchecked Sendable {
     }
 
     /// Provider sanity check over an assembled document: every inbound
-    /// must listen on loopback (an extension cannot bind public
-    /// addresses) and carry an explicit `listen`, a `tun` inbound must
-    /// exist and carry its file descriptor (a tunnel with nothing to
-    /// pump packets through launches a proxy, not a tunnel). Throws one
-    /// `.invalidInput` listing every problem found, so a single run
-    /// surfaces the whole list. Runs `build` first, so the geo gate and
-    /// every other assembly rule apply. For UI, prefer
-    /// `preflightIssues`, which returns the same problems as values.
+    /// must bind loopback with an explicit `listen`, and a `tun` inbound
+    /// must exist with its file descriptor. Throws one `.invalidInput`
+    /// listing every problem. Runs `build` first. For UI, prefer
+    /// `preflightIssues`.
     public func preflightForProvider(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -1255,9 +1018,8 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// The same check as `preflightForProvider`, returned instead of
-    /// thrown: an empty array means the document is provider-ready.
-    /// Render each string next to its fix instead of parsing an error.
+    /// Same check as `preflightForProvider`, returned instead of thrown:
+    /// an empty array means provider-ready.
     public func preflightIssues(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -1283,24 +1045,16 @@ public final class XraySession: @unchecked Sendable {
                 let isTun = entry["protocol"]?.stringValue == "tun"
                 if isTun {
                     sawTun = true
-                    // The document env is the only carrier the launch
-                    // honors: it clears the process variables first (the
-                    // engine never unsets what an earlier start left),
-                    // so a descriptor sitting only in the process would
-                    // be wiped before the engine reads it. Without a
-                    // document descriptor, the engine has no interface
-                    // to read packets from. Empty strings count as
-                    // missing on both sides.
+                    // The launch clears process variables first, so only the
+                    // document descriptor counts. Empty strings count as missing.
                     if let env = object["env"]?.objectValue {
                         for key in ["xray.tun.fd", "XRAY_TUN_FD"] {
                             if let raw = env[key] {
                                 if let text = raw.stringValue {
                                     if !text.isEmpty { sawTunFD = true }
                                 } else {
-                                    // Seen, but unusable: the launcher
-                                    // writes the descriptor as text, and a
-                                    // number here is a construction bug,
-                                    // not a descriptor.
+                                    // Unusable: the launcher writes the descriptor as
+                                    // text, so a number here is a construction bug.
                                     sawTunFD = true
                                     problems.append(
                                         "the tun descriptor '\(key)' is not a string: write the number as text through XraySessionOptions.environment"
@@ -1315,10 +1069,8 @@ public final class XraySession: @unchecked Sendable {
                             return String(cString: raw)
                         }
                         if processFDs.contains(where: { !$0.isEmpty }) {
-                            // Seen, but not usable: the launch clears the
-                            // process variables, so only the document counts.
-                            // Mark it seen to keep the generic missing-fd
-                            // message below from doubling this one.
+                            // Seen, but not usable: the launch clears process
+                            // variables. Marked seen to avoid a duplicate message.
                             sawTunFD = true
                             problems.append(
                                 "the tun descriptor lives only in the process environment, which the launch clears: move it into XraySessionOptions.environment (xray.tun.fd) or tun(fileDescriptor:)"
@@ -1326,11 +1078,9 @@ public final class XraySession: @unchecked Sendable {
                         }
                     }
                 } else if let rawPort = entry["port"] {
-                    // Every non-tun inbound listens on a socket: flag a
-                    // missing, malformed, out-of-range, or duplicate port
-                    // here instead of at engine traffic time. `tun` is
-                    // skipped deliberately. The engine ignores `port`
-                    // for it, so flagging one would be noise.
+                    // Flag missing, malformed, out-of-range, or duplicate ports
+                    // here instead of at traffic time. `tun` is skipped: the
+                    // engine ignores `port` for it.
                     let port: Int? = switch rawPort {
                     case .int(let port): port
                     case .string(let text): Int(text)
@@ -1355,10 +1105,7 @@ public final class XraySession: @unchecked Sendable {
                     )
                 }
                 guard !isTun, let listen = entry["listen"]?.stringValue else {
-                    // `tun` is exempt: the engine ignores `listen` for
-                    // it, so demanding one would be noise. Every other
-                    // inbound listens on a socket. Flag a missing one
-                    // here instead of at engine traffic time.
+                    // `tun` is exempt: the engine ignores `listen` for it.
                     if !isTun {
                         problems.append(
                             "inbound '\(tag)' sets no listen address: set it to 127.0.0.1 explicitly instead of relying on the engine default"
@@ -1367,10 +1114,8 @@ public final class XraySession: @unchecked Sendable {
                     continue
                 }
                 if !["127.0.0.1", "localhost", "::1"].contains(listen) {
-                    // Loopback-only is a policy, not an engine demand: the
-                    // provider is a privileged tunnel, and a wildcard
-                    // listener would expose the proxy to the LAN. Relax
-                    // it only if you also take the LAN exposure.
+                    // Loopback-only: a wildcard listener would expose the
+                    // provider proxy to the LAN.
                     problems.append(
                         "inbound '\(tag)' listens on \(listen): extensions can only bind loopback"
                     )
@@ -1394,31 +1139,16 @@ public final class XraySession: @unchecked Sendable {
         return problems
     }
 
-    /// Fetches a subscription feed, unwraps it, tops up geo assets, and
-    /// launches. This covers the whole provider start in one call. The feed is
-    /// fetched fresh every call: nothing is cached, nothing
-    /// auto-refreshes. `http(s)` requires status 200; anything else
-    /// (including `file:` URLs, handy for tests and bundled feeds) is
-    /// accepted as-is. A feed that parses as a JSON object launches as a
-    /// full document; anything else converts as share links. A JSON feed
-    /// is scrubbed before launch (only the asset-directory `env` keys
-    /// survive; inbounds must bind loopback), because the feed comes from
-    /// the network and the engine applies document `env` process-wide. When
-    /// `assetDirectory` is given it becomes the
-    /// download location unless something already named one: explicit
-    /// options environment wins first, then an `xray.location.asset`
-    /// inside the feed JSON's own `env`, then the directory itself.
-    /// Missing referenced databases are fetched into it, and the launch
-    /// then runs under `deadline` like
-    /// `start(_:options:deadline:)`. Feeds are capped
-    /// at the engine's own request limit (`timeoutSeconds` bounds the
-    /// wait): a declared or actual body past it throws before anything
-    /// is decoded, so a hostile feed can't park memory. The top-up scans
-    /// the feed text and the typed options without running `transform`,
-    /// so the launch assembles exactly once. References a transform
-    /// would inject are still caught by the launch-time gate instead.
-    /// Keep transforms idempotent regardless: assembly may run them in
-    /// other paths.
+    /// Fetches a subscription feed, tops up geo assets, and launches. The
+    /// feed is fetched fresh every call. HTTP requires status 200; other
+    /// schemes are accepted as-is. A JSON object launches as a full document,
+    /// anything else converts as share links. JSON feeds are scrubbed: only
+    /// asset-directory env keys survive, and inbounds must bind loopback.
+    /// When `assetDirectory` is given, explicit options env wins, then the
+    /// feed env, then the directory. Missing databases are fetched, and the
+    /// launch runs under `deadline`. Feeds are capped at the engine request
+    /// limit. The top-up skips `transform`; transform references are caught
+    /// by the launch-time gate. Keep transforms idempotent.
     public func start(
         remoteSubscription url: URL,
         ageSecret: String? = nil,
@@ -1427,12 +1157,8 @@ public final class XraySession: @unchecked Sendable {
         deadline: TimeInterval = 30,
         timeoutSeconds: TimeInterval = 30
     ) async throws {
-        // Fetch and geo top-up share one overall budget (`timeoutSeconds`),
-        // enforced by a wall clock, not the request's idle timer: an idle
-        // timer restarts on every byte, so a dripping server or mirror
-        // would hold the call forever. The launch below runs under the
-        // separate `deadline`, so the whole call ends within about
-        // `timeoutSeconds` plus `deadline`.
+        // Fetch and top-up share one wall-clock budget; the launch below
+        // runs under the separate `deadline`.
         let (unwrapped, resolved): (String, XraySessionOptions) = try await Self.withBudget(
             seconds: timeoutSeconds,
             timeout: XrayError.timedOut("subscription fetch and geo top-up exceeded its \(timeoutSeconds)s budget")
@@ -1442,10 +1168,8 @@ public final class XraySession: @unchecked Sendable {
             do {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = timeoutSeconds
-                // Stream, don't buffer: `data(for:)` would park an entire
-                // hostile body in memory before the cap below ever runs.
-                // The cap is enforced per byte, so an unknown or lying
-                // length can only cost the cap, never the machine.
+                // Stream with a byte cap; `data(for:)` would buffer a hostile
+                // body before the cap runs.
                 let cap = EngineTransport.maxRequestBytes
                 let (bytes, response) = try await self.urlSession.bytes(for: request)
                 if let http = response as? HTTPURLResponse {
@@ -1463,9 +1187,7 @@ public final class XraySession: @unchecked Sendable {
                    expected > 0, expected < Int64(cap) {
                     data.reserveCapacity(Int(expected))
                 }
-                // Chunked: checking the cap per byte on a hostile multi-MB
-                // body still walks every byte. Accumulate in 4 KiB pieces
-                // and check per piece instead.
+                // Accumulate in 4 KiB pieces and check the cap per piece.
                 var chunk = [UInt8]()
                 chunk.reserveCapacity(4096)
                 func flushChunk() throws {
@@ -1493,38 +1215,25 @@ public final class XraySession: @unchecked Sendable {
             } catch let error as XrayError {
                 throw error
             } catch {
-                // Cancellation is cooperative, never a fetch failure: rethrow
-                // it untouched so callers can distinguish cancel from error.
+                // Cancellation is cooperative: rethrow untouched.
                 if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
                     throw CancellationError()
                 }
-                // A timeout is a timeout: report it as one so the caller
-                // retries with a longer budget instead of debugging a
-                // document that was never even fetched.
+                // Report timeouts as timeouts so the caller retries with a
+                // longer budget.
                 if (error as NSError).code == NSURLErrorTimedOut {
                     throw XrayError.timedOut("subscription fetch exceeded its \(timeoutSeconds)s budget")
                 }
-                // The taxonomy has five cases and this is the honest one:
-                // the fetch failed outside the engine, and the step is
-                // named so retries know where to look (XrayDNS, route,
-                // server) instead of re-checking the document.
+                // The fetch failed outside the engine; name the step so retries
+                // know where to look.
                 throw XrayError.bridgeFailed("subscription fetch (network) failed: \(error.localizedDescription)")
             }
             let unwrapped = try Xray.shared.decodeSubscription(text, ageSecret: ageSecret)
             var resolved = options ?? Xray.shared.options()
             if let assetDirectory {
                 var env = resolved.environment ?? [:]
-                // Either spelling counts: the engine reads the dotted name
-                // first and the underscore one second, so a caller-set
-                // `XRAY_LOCATION_ASSET` already answers the lookup and must
-                // not be overridden. Next wins a feed that pins its own
-                // geodata in its JSON `env` (the databases travel with the
-                // feed); the explicit directory is the last resort.
-                // One decode for the whole top-up: the asset lookup and both
-                // reference scans below share it, and the launch's own build
-                // parses once more for validation. Two parses total of a
-                // capped feed instead of four. A raw link feed decodes to
-                // nil, which every scan below already treats as "no JSON".
+                // Precedence: explicit options env, then the feed env, then the
+                // directory. One decode shared by the scans below.
                 let feed = Self.tolerantDict(from: unwrapped)
                 if env["xray.location.asset"] == nil && env["XRAY_LOCATION_ASSET"] == nil {
                     env["xray.location.asset"] = Self.feedEnvAsset(in: feed) ?? assetDirectory.path
@@ -1533,17 +1242,13 @@ public final class XraySession: @unchecked Sendable {
                 let topUpDirectory = URL(
                     fileURLWithPath: env["xray.location.asset"] ?? env["XRAY_LOCATION_ASSET"] ?? assetDirectory.path
                 )
-                // Top up without assembling twice: scan the feed text plus
-                // the typed options for geo references (no conversion, no
-                // transform, no gate), fetch what is missing, then run the
-                // single real build with the gate on.
+                // Scans feed plus options without converting or transforming,
+                // fetches what is missing, then builds once with the gate on.
                 let needed = Self.referencedDatabases(feed: feed, options: resolved)
                 if !needed.isEmpty {
                     _ = try await Xray.shared.ensureAssets(for: nil, databases: needed, in: topUpDirectory)
                 }
-                // External files have no downloader behind them: fail here,
-                // naming the file and where it must be placed, instead of
-                // launching into the gate's refusal a moment later.
+                // No downloader serves external files: fail here naming the file.
                 let external = Self.referencedExternalFiles(feed: feed, options: resolved)
                 if !external.isEmpty {
                     let docEnv: XrayJSONObject? = resolved.environment.map { env in
@@ -1554,17 +1259,11 @@ public final class XraySession: @unchecked Sendable {
             }
             return (unwrapped, resolved)
         }
-        // A feed that is already a full JSON document launches as one: the
-        // share-link converter drops JSON documents (verified live, like
-        // vmess and wireguard links), so routing the feed through
-        // `.shareLinks` would throw after the top-up above already ran.
-        // A raw link feed never parses as a JSON object, so this branch
-        // only fires on real documents.
+        // A JSON document launches as JSON; the share-link converter
+        // rejects documents, so this branch only fires on real documents.
         if let feed = Self.tolerantDict(from: unwrapped) {
-            // The feed comes from the network but the engine applies every
-            // `env` key process-wide, so the document is scrubbed first:
-            // only the asset-directory keys survive, and inbounds must
-            // already bind loopback. See `sanitizeFeedDocument`.
+            // Scrubbed first: the engine applies every `env` key
+            // process-wide. Only asset-directory keys survive.
             let (sanitized, dropped) = try Self.sanitizeFeedDocument(feed)
             if !dropped.isEmpty {
                 log("subscription document dropped untrusted env keys: \(dropped.sorted().joined(separator: ", "))")
@@ -1577,25 +1276,15 @@ public final class XraySession: @unchecked Sendable {
 
     // MARK: - Private
 
-    /// Document `env` keys a subscription JSON feed may keep through the
-    /// one-call start. The engine applies every document `env` key to the
-    /// whole process, so a network feed must not smuggle process state:
-    /// only the geo asset directory survives (the top-up above may have
-    /// set it from the feed itself). Everything else, including any
-    /// `xray.tun.fd` the feed ships, is dropped and reported.
+    /// Env keys a subscription JSON feed may keep. Only the geo asset
+    /// directory survives; everything else is dropped and reported.
     private static let feedEnvAllowList: Set<String> = [
         "xray.location.asset", "XRAY_LOCATION_ASSET",
     ]
 
-    /// Scrubs a subscription JSON document before launch, returning the
-    /// launchable text plus the dropped `env` keys for the log. Inbounds
-    /// travel verbatim except the listen address: provider launches can
-    /// only bind loopback, so an explicit off-loopback listen throws
-    /// instead of launching a document the provider path cannot honor.
-    /// TUN inbounds are exempt (the engine ignores their listen), and a
-    /// missing listen passes through exactly as the manual path would
-    /// launch it. Hand-built documents via `configuration(.json(...))`
-    /// are the caller's own and are never scrubbed.
+    /// Scrubs a subscription JSON document, returning launchable text plus
+    /// dropped `env` keys. Provider launches only bind loopback, so an
+    /// explicit off-loopback listen throws. TUN inbounds are exempt.
     internal static func sanitizeFeedDocument(_ feed: XrayJSONObject) throws -> (json: String, dropped: [String]) {
         var doc = feed
         var dropped: [String] = []
@@ -1621,16 +1310,9 @@ public final class XraySession: @unchecked Sendable {
         return (try EngineTransport.serialize(.object(doc)), dropped)
     }
 
-    /// Geo databases a launch will need, read from the once-decoded feed
-    /// plus the typed options, without converting, transforming, or
-    /// gating, so the remote start assembles exactly once. A JSON feed is
-    /// scanned for `geosite:`/`geoip:` references in its routing and
-    /// dns sections; a raw link feed converts to outbounds, which carry
-    /// no references, so only the options matter there. References a
-    /// `transform` would inject are not visible here: they are still
-    /// caught by the launch-time gate, which refuses to run without
-    /// them. Keep transforms out of the asset path, or pre-fetch
-    /// those databases yourself.
+    /// Geo databases a launch needs, from the decoded feed plus typed
+    /// options, without converting or transforming. Transform references
+    /// stay invisible here and are caught by the launch-time gate.
     private static func referencedDatabases(feed: XrayJSONObject?, options: XraySessionOptions) -> [XrayGeoDatabase] {
         var names: Set<String> = []
         if let feed {
@@ -1657,8 +1339,7 @@ public final class XraySession: @unchecked Sendable {
                 }
             }
         }
-        // Sorted: deterministic download order, deterministic logs.
-        // The Set above would wander between runs otherwise.
+        // Sorted for deterministic download order and logs.
         return names.compactMap(XrayGeoDatabase.init).sorted { $0.rawValue < $1.rawValue }
     }
 
@@ -1670,10 +1351,8 @@ public final class XraySession: @unchecked Sendable {
         return nil
     }
 
-    /// External data files a remote launch will need: the same scan as
-    /// `referencedDatabases`, but for `ext:` filenames, which no
-    /// downloader can fetch. The top-up checks them for existence
-    /// instead of downloading them.
+    /// External data files a remote launch needs. No downloader fetches
+    /// them; the top-up checks existence instead.
     private static func referencedExternalFiles(feed: XrayJSONObject?, options: XraySessionOptions) -> [String] {
         var files: Set<String> = []
         if let feed {
@@ -1702,13 +1381,8 @@ public final class XraySession: @unchecked Sendable {
         return files.sorted()
     }
 
-    /// Fail-fast geo database check over the final, post-transform
-    /// document: what the routing and dns sections reference must exist
-    /// wherever the engine will look for it. The document's `env` counts
-    /// first, so an asset path shipped in it overrides the defaults.
-    /// Same precedence as the engine's own lookup, which checks the
-    /// document environment, then the process environment, before the
-    /// fixed fallback directories.
+    /// Fail-fast geo check over the final, post-transform document. The
+    /// document `env` takes precedence, matching engine lookup order.
     private static func checkGeoAssets(in config: XrayJSONObject) throws {
         let env = config["env"]?.objectValue
         try XrayGeoAssets.check(
@@ -1721,10 +1395,8 @@ public final class XraySession: @unchecked Sendable {
         )
     }
 
-    /// Guards every SOCKS inbound with the username + password. Other
-    /// inbound types (HTTP, dokodemo-door, TUN) pass through untouched.
-    /// A configuration with no SOCKS inbound is rejected as
-    /// misconfiguration.
+    /// Guards every SOCKS inbound. Other inbound types pass through
+    /// untouched. Throws when no SOCKS inbound exists.
     private static func applyCredentials(
         _ credentials: XrayCredentials?,
         to config: inout XrayJSONObject
@@ -1747,14 +1419,9 @@ public final class XraySession: @unchecked Sendable {
         config["inbounds"] = .array(inbounds)
     }
 
-    /// Guards one SOCKS inbound object with a username + password. An
-    /// inbound that already carries `users` or a `password` auth throws instead of
-    /// being silently replaced: overwriting the document's own guard
-    /// would lock out whoever those credentials belong to, and the
-    /// caller must resolve the conflict deliberately. The assembly's own
-    /// `auth: "noauth"` marker (written when the entry has no credentials
-    /// of its own) counts as unguarded. Re-guarding with the identical
-    /// pair is a no-op so re-applying options stays idempotent.
+    /// Guards one SOCKS inbound. Throws when it already carries auth instead
+    /// of replacing it. The `auth: "noauth"` marker counts as unguarded.
+    /// Re-guarding with the identical pair is a no-op.
     private static func guardSocksInbound(_ inbound: inout XrayJSONObject, using credentials: XrayCredentials) throws {
         let settings = inbound["settings"]?.objectValue ?? [:]
         if let users = settings["users"]?.arrayValue,
@@ -1783,19 +1450,12 @@ public final class XraySession: @unchecked Sendable {
     }
 
     /// Finds the outbound `.proxy` destinations resolve to, tagging an
-    /// untagged winner `"proxy"` in place so later stages agree on the
-    /// name. Returns nil when the document has no outbounds, when the
-    /// winner is not an object at all, or when nothing qualifies as a
-    /// proxy: there is deliberately no fallback to the first outbound.
-    /// A document of only passthrough outbounds (`freedom`,
-    /// `blackhole`, `dns`, `loopback`) has no proxy, and resolving
-    /// `.proxy` to `direct` would silently send tunnel traffic around
-    /// the tunnel. The caller throws instead of aliasing.
+    /// untagged winner `"proxy"` in place. Returns nil when nothing
+    /// qualifies; there is no fallback to the first outbound.
     private static func ensureProxyTag(in config: inout XrayJSONObject) -> String? {
         guard case .array(var outbounds) = config["outbounds"], !outbounds.isEmpty else { return nil }
         let passthrough: Set<String> = ["freedom", "blackhole", "dns", "loopback"]
-        // No `?? outbounds.startIndex` fallback here. See the doc
-        // comment: an unqualified winner must fail, never alias.
+        // No fallback: an unqualified winner must fail, never alias.
         guard let index = outbounds.firstIndex(where: { outbound in
             guard case .object(let entry) = outbound else { return false }
             guard case .string(let proto) = entry["protocol"] else { return false }
@@ -1808,7 +1468,6 @@ public final class XraySession: @unchecked Sendable {
         return "proxy"
     }
 
-    /// The first outbound's tag, if any.
     private static func firstOutboundTag(in config: XrayJSONObject) -> String? {
         guard case .array(let outbounds) = config["outbounds"],
               case .object(let first) = outbounds.first,
@@ -1816,11 +1475,9 @@ public final class XraySession: @unchecked Sendable {
         return tag
     }
 
-    /// Appends the standard `direct` (freedom), `block` (blackhole), and
-    /// `dns-out` (dns) outbounds when the routing rules reference
-    /// them but the document does not define them. A `final`
-    /// destination arrives as a trailing match-all rule, so it is
-    /// covered by the same scan. No special case.
+    /// Appends standard `direct`, `block`, and `dns-out` outbounds when
+    /// referenced but undefined. A `final` destination is covered by the
+    /// same scan.
     private static func ensureStandardOutbounds(in config: inout XrayJSONObject) {
         guard case .object(let routing) = config["routing"],
               case .array(let rules) = routing["rules"] else { return }
@@ -1848,31 +1505,13 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Routes the `dokodemo-door` DNS-relay inbounds at an
-    /// `inboundTag` → `dns-out` rule: without it the relay's queries
-    /// fall through to `final` (or the proxy) instead of the local
-    /// resolver. Appends one rule covering every relay tag no rule
-    /// already claims, and creates the routing section when the document
-    /// has none. A `dns` section is deliberately not required. The relay
-    /// forwards to its own configured address either way, and the route
-    /// is about the relay's traffic, not the section. Runs after the
-    /// transform so transform-added relays are covered; runs before the
-    /// standard-outbound backfill so a referenced `dns-out` always
-    /// exists. An explicit route for a tag always wins over this
-    /// default. Only unclaimed tags are appended.
+    /// Routes `dokodemo-door` DNS-relay inbounds to `dns-out`. Appends one
+    /// rule per unclaimed relay tag; explicit routes win. Runs after the
+    /// transform and before the standard-outbound backfill.
     ///
-    /// Only inbounds shaped like a DNS relay are routed: the remote
-    /// `settings.port` or the local `port` must be 53 (either as a
-    /// number or as text). The same inbound type doubles as a
-    /// transparent redirect, and routing a port-80/443 redirect into
-    /// `dns-out` would hijack non-DNS traffic. A fully-configured
-    /// redirect to any other port is left alone. An inbound with no
-    /// `settings` at all is treated as a relay: there is nothing to
-    /// redirect with, so it can only be the DNS use. The `dns-out`
-    /// created by the backfill is a bare protocol-plus-tag skeleton,
-    /// and that is enough: the engine needs no `settings` on a dns
-    /// outbound (verified: a document carrying exactly this skeleton
-    /// launches).
+    /// Only port-53 inbounds are routed. A settings-carrying inbound to any
+    /// other port is a redirect and is left alone; an inbound with no
+    /// `settings` is treated as a relay.
     private static func ensureDNSRelayRoute(in config: inout XrayJSONObject) {
         guard case .array(let inbounds) = config["inbounds"] else { return }
         let relayTags = inbounds.compactMap { inbound -> String? in
@@ -1906,9 +1545,8 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Port-53 evidence for the relay heuristic above, accepting the
-    /// number and text spellings on both the local port and the remote
-    /// `settings.port`.
+    /// Port-53 check for the relay heuristic, accepting number and text
+    /// spellings on local and remote ports.
     private static func looksLikeDNSRelay(_ entry: XrayJSONObject) -> Bool {
         let local: XrayJSONValue? = entry["port"]
         let remote: XrayJSONValue? = entry["settings"]?.objectValue?["port"]
@@ -1916,9 +1554,7 @@ public final class XraySession: @unchecked Sendable {
             if value?.intValue == 53 { return true }
             if value?.stringValue == "53" { return true }
         }
-        // No `settings` at all: nothing to redirect with, so the DNS
-        // use is the only one left. A settings-carrying inbound
-        // to any other port is a redirect, not a relay.
+        // No `settings`: nothing to redirect with, so this is a relay.
         return entry["settings"] == nil
     }
 
@@ -1933,22 +1569,16 @@ public final class XraySession: @unchecked Sendable {
         sink?(message)
     }
 
-    /// The last lifecycle notes this session recorded, oldest first,
-    /// capped at 200 entries: launches, byte counts, failures. A history
-    /// of package-side actions, not engine output. For engine output, see `recentEngineLogs`.
+    /// Lifecycle notes recorded by this session, oldest first, capped at
+    /// 200 entries. Package-side history, not engine output.
     public func recentLogs(limit: Int = 200) -> [String] {
         stateLock.withLock { Array(_entries.suffix(max(0, limit))) }
     }
 
-    /// Tails the engine's own log file named by the last launched
-    /// document: the `access` / `error` paths in its log section. Paths
-    /// are adopted only on a successful launch, so this tails the
-    /// current run. A failed launch keeps the previous run's tail. The
-    /// engine only writes when the document points it at files, so a
-    /// `stdout`, `stderr`, `none`, or missing path throws `.invalidInput`
-    /// naming the fix. Reads at most the trailing 256 KiB, so a verbose
-    /// access log can't blow up the caller. The bridge exposes no log
-    /// stream, so this is file tailing, the only engine output there is.
+    /// Tails the engine log file named by the last launched document.
+    /// Paths are adopted only on successful launch. Reads at most the
+    /// trailing 256 KiB. Throws `.invalidInput` when the document points
+    /// at no file.
     public func recentEngineLogs(_ kind: XrayEngineLogKind = .error, lines: Int = 100) throws -> [String] {
         let path: String? = stateLock.withLock {
             switch kind {
@@ -1993,11 +1623,8 @@ public final class XraySession: @unchecked Sendable {
     }
 
     private static func filePath(_ value: String?) -> String? {
-        // `none`, `stdout`, and `stderr` are streams, not files: nothing
-        // to tail, so they record as missing and `recentEngineLogs`
-        // throws the "point at a file" guidance instead of a read error.
-        // Compared case-insensitively. The engine treats `STDERR` the
-        // same as `stderr`, so the filter must too.
+        // `none`, `stdout`, and `stderr` are streams, not files. Compared
+        // case-insensitively.
         guard let value, !value.isEmpty else { return nil }
         let lowered = value.lowercased()
         guard lowered != "none", lowered != "stdout", lowered != "stderr" else { return nil }
@@ -2009,9 +1636,8 @@ public final class XraySession: @unchecked Sendable {
         usage.reset()
     }
 
-    // Clears launch side effects on stop. The log file paths survive:
-    // the files are still on disk, so `recentEngineLogs` keeps
-    // tailing the last run until the next start overwrites them.
+    // Log paths survive stop: the files remain, so tailing continues
+    // until the next start overwrites them.
     private func markStopped() {
         stateLock.withLock {
             _connectedSince = nil
@@ -2019,9 +1645,7 @@ public final class XraySession: @unchecked Sendable {
     }
 }
 
-/// Username + password guarding the local entry points. Applied to every
-/// SOCKS inbound in the assembled configuration (`auth: "password"`
-/// with the pair in `users`); other inbound types are untouched.
+/// Username and password applied to every SOCKS inbound.
 public struct XrayCredentials: Sendable {
     public var username: String
     public var password: String
@@ -2032,11 +1656,10 @@ public struct XrayCredentials: Sendable {
     }
 }
 
-/// Traffic-sniffing settings injected into a configuration's inbounds
-/// before launch. Applied per inbound: inbounds that already carry their
-/// own `sniffing` object keep it, every other inbound receives this one.
+/// Sniffing settings applied per inbound. Inbounds with their own
+/// `sniffing` object keep it.
 public struct XraySniffing: Codable, Sendable {
-    /// XrayDestination protocols to sniff (e.g. "http", "tls", "quic", "fakedns").
+    /// Destination protocols to sniff.
     public var destOverride: [String]
 
     /// Whether sniffing is on.
@@ -2076,8 +1699,7 @@ public struct XraySniffing: Codable, Sendable {
         ]
     }
 
-    /// Merges these settings into every inbound of a parsed configuration
-    /// dictionary that does not already define `sniffing`.
+    /// Merges these settings into every inbound without its own `sniffing`.
     func inject(into config: inout XrayJSONObject) {
         guard case .array(var inbounds) = config["inbounds"] else { return }
         for index in inbounds.indices {
@@ -2090,9 +1712,7 @@ public struct XraySniffing: Codable, Sendable {
     }
 }
 
-// Value factories for session credentials, sniffing, and the full options
-// bag. `start`/`build` still take `XraySessionOptions`; this only changes how one is
-// made.
+// Value factories for credentials, sniffing, and options.
 extension Xray {
     public func credentials(username: String, password: String) -> XrayCredentials {
         XrayCredentials(username: username, password: password)

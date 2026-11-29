@@ -6,9 +6,8 @@ import Foundation
 // `validate`, which only checks.
 
 extension Xray {
-    /// A session to hold onto for the app's lifetime: it owns the launch
-    /// lifecycle with an optional log sink. The sink is an escaping
-    /// closure (the session holds it), passed trailing:
+    /// A session for the app lifetime. Owns the launch lifecycle with an
+    /// optional log sink. The sink is escaping and passed trailing:
     ///
     /// ```swift
     /// let session = Xray.shared.newSession { print("[xray]", $0) }
@@ -17,9 +16,8 @@ extension Xray {
         XraySession(logger: logger)
     }
 
-    /// Builds a runnable configuration from JSON text or share links, with
-    /// the session defaults applied. No session is needed when you only want
-    /// the document. Persist it for later use.
+    /// Builds a runnable configuration with session defaults applied. No
+    /// session needed when only the document is wanted.
     public func configuration(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -27,9 +25,8 @@ extension Xray {
         try XraySession().build(source, options: options ?? XraySessionOptions())
     }
 
-    /// Checks a source the way `start` would, without starting anything.
-    /// Throws the engine's parser complaint. It rejects bad user input
-    /// without launching.
+    /// Checks a source the way `start` would, without starting. Throws the
+    /// engine parser complaint.
     public func validate(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
@@ -37,23 +34,18 @@ extension Xray {
         try XraySession().validate(source, options: options ?? XraySessionOptions())
     }
 
-    /// Starts an assembly from a server description: share links or one
-    /// outbound object. The one-call path from intent to a runnable
-    /// document (conversion/wrapping, entries, sections, patches
-    /// applied). Tune the result through the returned assembly before
-    /// calling `assemble()` on it. Full documents are rejected.
-    /// Pass those through `configuration(.json(...))`.
+    /// Starts an assembly from share links or one outbound object. Tune the
+    /// returned assembly before calling `assemble()`. Full documents are
+    /// rejected; pass them through `configuration(.json(...))`.
     public func assembler(_ source: XrayAssemblySource) -> XrayAssembly {
         XrayAssembly(source: source)
     }
 
-    /// Builds a runnable proxy document from a server description in one
-    /// call: conversion/wrapping plus local inbounds and sections, no
-    /// struct construction. A socks inbound on `socksPort` is included by default (matching the native
-    /// apps); pass nil to leave it out, or a port for an HTTP inbound via
-    /// `httpPort`. The DNS relay ships by default (local queries need a
-    /// door); pass `dnsRelay: false` to drop it. For TUN,
-    /// observatory, or patches, use `assembler(_:)`.
+    /// Builds a runnable proxy document in one call, with no struct
+    /// construction. A socks inbound on `socksPort` and the DNS relay ship
+    /// by default; pass nil or `dnsRelay: false` to drop them. Set
+    /// `httpPort` to add an HTTP inbound. For TUN, observatory, or patches,
+    /// use `assembler(_:)`.
     public func proxyConfiguration(
         _ source: XrayAssemblySource,
         remarks: String? = nil,

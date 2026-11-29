@@ -1,13 +1,10 @@
 import Foundation
 
-// Live traffic insight without new dependencies: the engine already ships a
-// XrayMetrics HTTP endpoint that publishes per-tag byte counters. Point the
-// assembly at a `metricsPort`, launch, then poll the endpoint with
-// `XrayTrafficMonitor`. Speed is the delta between snapshots, totals are the
-// running sum. Works with the stock engine on every supported OS.
+// Live traffic via the engine XrayMetrics endpoint. Point assembly at a
+// `metricsPort`, launch, then poll with `XrayTrafficMonitor`.
 
-/// The engine's XrayMetrics HTTP service: one object, one localhost listener.
-/// Wired in by `metricsPort`, so you never spell the section by hand:
+/// The engine XrayMetrics HTTP service: one object, one localhost listener.
+/// Wired in by `metricsPort`.
 ///
 /// ```swift
 /// var assembly = Xray.shared.assembler(.shareLinks(text))
@@ -15,14 +12,9 @@ import Foundation
 /// let config = try assembly.assemble()
 /// ```
 public struct XrayMetrics: Sendable {
-    /// Section tag. Cosmetic to the engine. Counters are keyed by
-    /// inbound/outbound tag, not by this. It only labels the section
-    /// for readers of the JSON. `options(metricsPort:)` always wires
-    /// the default tag; a custom tag travels only when you place the
-    /// section yourself (raw JSON or a transform).
+    /// Section tag. Cosmetic; counters are keyed by inbound/outbound tag.
     public var tag: String
-    /// Localhost port serving `/debug/vars`. Keep it out of the ports
-    /// your entries listen on; `verifyAvailablePorts` finds a safe one.
+    /// Localhost port serving `/debug/vars`. Must not collide with entry ports.
     public var port: Int
 
     internal init(tag: String = "XrayMetrics", port: Int) {
@@ -38,15 +30,13 @@ public struct XrayMetrics: Sendable {
     }
 }
 
-/// Byte counters for one inbound or outbound tag, as published by the
-/// engine. Cumulative since engine start; the engine zeroes them only on
-/// restart, so deltas across a restart clamp instead of going negative.
+/// Byte counters for one tag, cumulative since engine start. Deltas across
+/// a restart clamp instead of going negative.
 public struct XrayTrafficCounter: Sendable {
     public var up: Int64
     public var down: Int64
 
-    /// Read model: snapshots come from the engine, but fakes and previews
-    /// build them by hand.
+    /// Read model: snapshots come from the engine; fakes build them by hand.
     public init(up: Int64 = 0, down: Int64 = 0) {
         self.up = up
         self.down = down
@@ -54,10 +44,8 @@ public struct XrayTrafficCounter: Sendable {
 
     public var total: Int64 { up &+ down }
 
-    /// Later minus earlier. If the later reading is smaller, the engine
-    /// restarted between snapshots and "before" is meaningless. The
-    /// whole later reading counts as new traffic instead of clamping to
-    /// zero and silently dropping post-restart bytes.
+    /// Later minus earlier. A smaller later reading means the engine
+    /// restarted; the whole later reading counts as new traffic.
     func delta(since earlier: XrayTrafficCounter) -> XrayTrafficCounter {
         XrayTrafficCounter(
             up: up >= earlier.up ? up - earlier.up : up,
@@ -66,18 +54,11 @@ public struct XrayTrafficCounter: Sendable {
     }
 }
 
-/// Per-outbound health probing, told to the engine as the `observatory`
-/// section. Every outbound whose tag matches one of the `subjectSelector`
-/// prefixes gets an HTTP probe through itself on the configured interval;
-/// results land in the XrayMetrics endpoint and surface as
-/// `XrayTrafficSnapshot.observatory`. Requires `metricsPort` to be set.
-/// Probing without metrics has no readable results.
-///
+/// Per-outbound health probing as the `observatory` section. Results surface
+/// as `XrayTrafficSnapshot.observatory`. Requires `metricsPort`.
 /// The factory rejects an empty selector, a non-http(s) probe URL, and a
-/// malformed Go interval up front. What it cannot check is whether the
-/// selector matches anything: a selector no outbound tag starts with
-/// probes nothing and reports nothing, silently. After launch, confirm
-/// your tags appear in the snapshot before trusting an empty delay map.
+/// malformed Go interval. A selector matching nothing probes nothing and
+/// reports nothing.
 ///
 /// ```swift
 /// Xray.shared.options(
@@ -86,24 +67,19 @@ public struct XrayTrafficCounter: Sendable {
 /// )
 /// ```
 public struct XrayObservatory: Sendable {
-    /// Tag prefixes to probe. A list ends up as plain prefix matching:
-    /// `"fast"` matches `"fast-v1"` and `"fastest"`; the empty string
-    /// matches every outbound, including `direct` and `block` if their
-    /// tags start the same way, so scope selectors to proxy tags.
+    /// Tag prefixes to probe. Plain prefix matching; the empty string
+    /// matches every outbound, so scope selectors to proxy tags.
     public var subjectSelector: [String]
 
-    /// The URL the probe requests. Probed through every selected outbound
-    /// on every interval, so a heavy page here is per-outbound traffic.
-    /// Keep it a light endpoint that answers 204.
+    /// Probe request URL. Fetched through every selected outbound on every
+    /// interval; keep it light.
     public var probeURL: String
 
-    /// How often to probe. Go duration syntax: `"30s"`, `"1m"`, `"2h"`.
-    /// Shorter intervals refresh delays faster and burn more data across
-    /// every selected outbound; `"0s"` disables probing at the engine.
+    /// Probe interval in Go duration syntax. Shorter intervals cost more
+    /// data; `"0s"` disables probing at the engine.
     public var probeInterval: String
 
-    /// Whether all selected outbounds are probed at once instead of
-    /// round-robin. Faster but burstier on the network.
+    /// Whether selected outbounds are probed at once instead of round-robin.
     public var enableConcurrency: Bool
 
     internal init(
@@ -128,30 +104,26 @@ public struct XrayObservatory: Sendable {
     }
 }
 
-/// What one health probe knows about an outbound: whether it relayed the
-/// probe request, how long the relay took, and when it was last seen.
-/// One entry per selected outbound tag, under
-/// `XrayTrafficSnapshot.observatory`.
+/// One health probe result per selected outbound tag.
 public struct XrayOutboundProbe: Sendable {
     /// Whether the outbound relayed the last probe.
     public var alive: Bool
 
-    /// Round trip of the last successful probe, in milliseconds. Nil when
-    /// the outbound has no successful probe on record.
+    /// Round trip of the last successful probe, in milliseconds. Nil with
+    /// no successful probe on record.
     public var delayMilliseconds: Int64?
 
-    /// The engine's own text for why the last probe failed. Nil when the
-    /// last probe succeeded or no probe was made yet.
+    /// Engine text for the last probe failure. Nil when the last probe
+    /// succeeded or none was made yet.
     public var failureReason: String?
 
-    /// When the outbound was last known alive (millisecond precision).
+    /// When the outbound was last known alive.
     public var lastSeen: Date?
 
     /// When the outbound was last tried, alive or not.
     public var lastTry: Date?
 
-    /// Read model: probes come from the engine, but fakes and previews
-    /// build them by hand.
+    /// Read model: probes come from the engine; fakes build them by hand.
     public init(alive: Bool, delayMilliseconds: Int64?, failureReason: String?, lastSeen: Date?, lastTry: Date?) {
         self.alive = alive
         self.delayMilliseconds = delayMilliseconds
@@ -161,18 +133,15 @@ public struct XrayOutboundProbe: Sendable {
     }
 }
 
-/// One reading of the XrayMetrics endpoint: every tagged inbound and
-/// outbound, plus summed totals.
+/// One reading of the XrayMetrics endpoint.
 public struct XrayTrafficSnapshot: Sendable {
     public var taken: Date
     public var inbound: [String: XrayTrafficCounter]
     public var outbound: [String: XrayTrafficCounter]
-    /// Health probes from the `observatory` section, when the assembly
-    /// set one up. Empty otherwise.
+    /// Health probes, empty when no `observatory` section was assembled.
     public var observatory: [String: XrayOutboundProbe]
 
-    /// Read model: snapshots come from the engine, but fakes and previews
-    /// build them by hand. Pair with `decodeSnapshot` for canned JSON.
+    /// Read model: snapshots come from the engine; fakes build them by hand.
     public init(
         taken: Date = Date(),
         inbound: [String: XrayTrafficCounter] = [:],
@@ -185,9 +154,8 @@ public struct XrayTrafficSnapshot: Sendable {
         self.observatory = observatory
     }
 
-    /// Byte counters are cumulative and saturating: sums clamp at
-    /// `Int64.max` instead of wrapping, so months of uptime must not
-    /// turn totals negative and read as a restart to the watchdog.
+    /// Cumulative and saturating: sums clamp at `Int64.max` instead of
+    /// wrapping.
     public var totalUp: Int64 {
         saturatingSum(inbound.values.map(\.up) + outbound.values.map(\.up))
     }
@@ -196,12 +164,8 @@ public struct XrayTrafficSnapshot: Sendable {
         saturatingSum(inbound.values.map(\.down) + outbound.values.map(\.down))
     }
 
-    /// Uplink/downlink counted on the outbound side only. The engine
-    /// counts every byte twice: once on the inbound it entered
-    /// through, once on the outbound it left through, so `totalUp` /
-    /// `totalDown` are 2x the bytes on the wire. Dashboard totals and
-    /// speeds want this side: for proxy mode it equals the bytes the
-    /// device exchanged with the network.
+    /// Outbound-side counts only. The engine counts every byte twice, so
+    /// `totalUp` / `totalDown` are 2x the bytes on the wire.
     public var uplink: Int64 {
         saturatingSum(outbound.values.map(\.up))
     }
@@ -211,16 +175,14 @@ public struct XrayTrafficSnapshot: Sendable {
         saturatingSum(outbound.values.map(\.down))
     }
 
-    /// Bytes moved between two snapshots, with per-second rates derived
-    /// from the wall-clock gap between them.
+    /// Bytes moved between two snapshots, with rates from the wall-clock gap.
     public func delta(since earlier: XrayTrafficSnapshot) -> XrayTrafficDelta {
         let seconds = max(0, taken.timeIntervalSince(earlier.taken))
         func diffed(
             _ later: [String: XrayTrafficCounter],
             _ before: [String: XrayTrafficCounter]
         ) -> [String: XrayTrafficCounter] {
-            // Union of both key sets: a tag dropped on restart
-            // still appears (at zero), instead of silently vanishing.
+            // Union of both key sets: a tag dropped on restart still appears.
             var out: [String: XrayTrafficCounter] = [:]
             for tag in Set(later.keys).union(before.keys) {
                 out[tag] = (later[tag] ?? XrayTrafficCounter()).delta(since: before[tag] ?? XrayTrafficCounter())
@@ -241,11 +203,8 @@ public struct XrayTrafficSnapshot: Sendable {
     }
 }
 
-/// What moved during an interval: per-tag byte deltas with totals and
-/// rates. `uplinkPerSecond` over a one-second poll *is* the upload
-/// speed. Like the snapshot, `totalUp` / `totalDown` double-count
-/// (inbound plus outbound); `uplink` / `downlink` count the outbound
-/// side only and match the bytes on the wire.
+/// Byte deltas for one interval, with totals and rates. `totalUp` /
+/// `totalDown` double-count; `uplink` / `downlink` count outbound only.
 public struct XrayTrafficDelta: Sendable {
     public var seconds: Double
     public var inbound: [String: XrayTrafficCounter]
@@ -253,8 +212,7 @@ public struct XrayTrafficDelta: Sendable {
     public var totalUp: Int64
     public var totalDown: Int64
 
-    /// Read model: deltas come from diffing snapshots, but fakes and
-    /// previews build them by hand.
+    /// Read model: deltas come from diffing snapshots; fakes build them by hand.
     public init(
         seconds: Double = 0,
         inbound: [String: XrayTrafficCounter] = [:],
@@ -269,7 +227,7 @@ public struct XrayTrafficDelta: Sendable {
         self.totalDown = totalDown
     }
 
-    /// Outbound-side bytes up over the interval; see `XrayTrafficSnapshot.uplink`.
+    /// Outbound-side bytes up over the interval.
     public var uplink: Int64 {
         saturatingSum(outbound.values.map(\.up))
     }
@@ -287,20 +245,20 @@ public struct XrayTrafficDelta: Sendable {
         seconds > 0 ? max(0, Double(totalDown) / seconds) : 0
     }
 
-    /// Outbound-side upload speed; prefer this for dashboards.
+    /// Outbound-side upload speed.
     public var uplinkPerSecond: Double {
         seconds > 0 ? max(0, Double(uplink) / seconds) : 0
     }
 
-    /// Outbound-side download speed; prefer this for dashboards.
+    /// Outbound-side download speed.
     public var downlinkPerSecond: Double {
         seconds > 0 ? max(0, Double(downlink) / seconds) : 0
     }
 }
 
-/// Polls the engine's XrayMetrics endpoint (`/debug/vars`) and returns typed
-/// snapshots. One monitor per metrics port; poll about once a second and
-/// diff consecutive snapshots for speed:
+/// Polls the XrayMetrics endpoint (`/debug/vars`) and returns typed
+/// snapshots. Poll about once a second and diff consecutive snapshots
+/// for speed:
 ///
 /// ```swift
 /// let monitor = try Xray.shared.trafficMonitor(port: 10085)
@@ -316,7 +274,7 @@ public struct XrayTrafficDelta: Sendable {
 public struct XrayTrafficMonitor: Sendable {
     public var host: String
     public var port: Int
-    /// Per request, so a wedged endpoint can't hang the poll loop.
+    /// Per request, so a wedged endpoint cannot hang the poll loop.
     public var timeoutSeconds: Double
 
     internal init(port: Int, host: String = "127.0.0.1", timeoutSeconds: Double = 5) {
@@ -325,10 +283,8 @@ public struct XrayTrafficMonitor: Sendable {
         self.timeoutSeconds = timeoutSeconds
     }
 
-    /// Rejects `host:port` shapes before bracketing confuses them with
-    /// an IPv6 literal: the port belongs in `port`, not in `host`.
-    /// Shared by `snapshot()` and the factory, so a bad host fails at
-    /// construction, not on the first poll.
+    /// Rejects `host:port` shapes: the port belongs in `port`, not `host`.
+    /// A bad host fails at construction, not on the first poll.
     static func checkHostShape(_ host: String) throws {
         let parts = host.split(separator: ":", omittingEmptySubsequences: false)
         if (host.hasPrefix("[") && host.contains("]:")) ||
@@ -341,13 +297,12 @@ public struct XrayTrafficMonitor: Sendable {
         guard (1 ... 65_535).contains(port) else {
             throw XrayError.invalidInput("metrics port \(port) is outside 1...65535")
         }
-        // Stamp before the request: `delta` divides by the gap between
-        // stamps, and stamping after the read would silently drop the
-        // request latency from sub-second polls.
+        // Stamp before the request: stamping after would drop request
+        // latency from sub-second polls.
         let taken = Date()
         try Self.checkHostShape(host)
-        // Bracket bare IPv6 literals, or the port after the final colon
-        // reads as part of the address and URL formation fails.
+        // Bracket bare IPv6 literals so the port does not read as part of
+        // the address.
         let hostPart = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
         guard let url = URL(string: "http://\(hostPart):\(port)/debug/vars") else {
             throw XrayError.invalidInput("metrics host \(host) does not form a valid URL")
@@ -359,10 +314,8 @@ public struct XrayTrafficMonitor: Sendable {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
-            // A cancelled poll loop must stay cancellable: URLSession
-            // reports task cancellation as URLError(.cancelled), not as
-            // CancellationError, so map both instead of wrapping either
-            // as a bridge failure. Same rule as the subscription fetch.
+            // Cancellation stays cancellable: URLSession reports it as
+            // URLError(.cancelled), so map both instead of wrapping.
             if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
                 throw CancellationError()
             }
@@ -375,12 +328,7 @@ public struct XrayTrafficMonitor: Sendable {
         return try Self.decodeSnapshot(from: data, taken: taken)
     }
 
-    /// Parses one `/debug/vars` body. Separate from `snapshot` so the
-    /// shape is unit-testable without a running engine. The stamp is a
-    /// parameter (defaulting to now) so callers control it. Two
-    /// snapshots stamped in the same instant still diff to a zero
-    /// interval and silent zero rates, so sub-second polling needs the
-    /// real stamps `snapshot()` takes. Public so fakes can build canned
+    /// Parses one `/debug/vars` body. Public so fakes can build canned
     /// snapshots from canned JSON.
     public static func decodeSnapshot(from data: Data, taken: Date = Date()) throws -> XrayTrafficSnapshot {
         do {
@@ -397,14 +345,12 @@ public struct XrayTrafficMonitor: Sendable {
     }
 }
 
-/// Fires `onStall` when engine traffic totals stop advancing for
-/// `stalledAfter`. The bridge answers but bytes do not move: dead routing
-/// or a wedged engine. Polls `snapshot()` every `interval`
-/// and latches: one fire per stall episode, reset by any movement. An
-/// idle tunnel reads as stalled, so start the watchdog after first
-/// traffic or set `stalledAfter` generously. `onStall` runs on the
-/// watchdog's task. Hop to your queue inside it. Create, `start`, and
-/// `stop` from one serial context.
+/// Fires `onStall` when traffic totals stop advancing for `stalledAfter`.
+/// Polls `snapshot()` every `interval` and latches one fire per stall
+/// episode, reset by any movement. An idle tunnel reads as stalled, so
+/// start the watchdog after first traffic or set `stalledAfter`
+/// generously. `onStall` runs on the watchdog task. Create, `start`,
+/// and `stop` from one serial context.
 public final class XrayTrafficWatchdog: @unchecked Sendable {
     private let monitor: XrayTrafficMonitor
     private let interval: TimeInterval
@@ -412,9 +358,7 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
     private let onStall: @Sendable () -> Void
     private let lock = NSLock()
     private var task: Task<Void, Never>?
-    /// Which `start` owns the current loop. `stop` cancels the task but
-    /// cannot join it, so an old loop may still be between its checks
-    /// when a new one begins. The epoch lets the loser stand down
+    /// Which `start` owns the current loop. Lets the loser stand down
     /// instead of double-polling and double-firing.
     private var epoch: Int = 0
 
@@ -458,11 +402,8 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
         task?.cancel()
     }
 
-    /// Begins polling. Restartable: starting again stops the old loop,
-    /// and the old loop exits at its next check via the epoch. The two
-    /// never fire together. Polls can briefly overlap (`stop` cannot
-    /// abort an in-flight HTTP read), so keep `onStall` idempotent: the
-    /// epoch guarantees at most one fire per stall episode.
+    /// Begins polling. Restartable; the old loop exits at its next check.
+    /// Polls can briefly overlap, so keep `onStall` idempotent.
     public func start() {
         lock.withLock {
             task?.cancel()
@@ -487,8 +428,7 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
         }
     }
 
-    /// Stops polling. Safe when idle. The in-flight loop exits at its
-    /// next cancellation check.
+    /// Stops polling. Safe when idle.
     public func stop() {
         lock.withLock {
             task?.cancel()
@@ -497,18 +437,13 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
         }
     }
 
-    /// Epoch check for one poll loop. Each call re-resolves the weak
-    /// reference from `start`, so the loop holds self strongly only for
-    /// this call, never across an await. False once stopped, restarted,
+    /// Epoch check for one poll loop. False once stopped, restarted,
     /// or deallocated.
     private func isCurrent(_ candidate: Int) -> Bool {
         lock.withLock { candidate == epoch }
     }
 
-    /// The poll loop. Static so the task owns no watchdog reference:
-    /// `shouldRun` re-resolves a weak reference per check and the loop
-    /// stands down when it returns false. Same latching and restart
-    /// semantics as before, only the ownership changed.
+    /// The poll loop. Static so the task owns no watchdog reference.
     private static func run(
         monitor: XrayTrafficMonitor,
         interval: TimeInterval,
@@ -517,35 +452,23 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
         shouldRun: @Sendable () -> Bool
     ) async {
         var last = try? await monitor.snapshot()
-        // `ContinuousClock` needs iOS 16; `systemUptime` is monotonic
-        // back to iOS 4, and a stall clock must never jump with the wall
-        // clock anyway.
         var lastAdvance = ProcessInfo.processInfo.systemUptime
         var fired = false
         while !Task.isCancelled, shouldRun() {
             try? await Task.sleep(nanoseconds: trafficSleepNanoseconds(interval))
             guard !Task.isCancelled, shouldRun() else { return }
-            // A failed snapshot counts the same as a stale one: the
-            // endpoint answering nothing is the stall, whether the
-            // engine died or only its listener did. No baseline, slow
-            // listener startup, and a dead port all converge here, so
-            // start the watchdog after one manual `snapshot()` or set
-            // `stalledAfter` generously.
+            // A failed snapshot counts as a stall. Start the watchdog after
+            // one manual `snapshot()` or set `stalledAfter` generously.
             if let now = try? await monitor.snapshot() {
                 if let previous = last {
-                    // Any movement counts: growth is traffic, a drop is an
-                    // engine restart resetting its counters. Fresh traffic,
-                    // not a stall. Only exactly-equal totals mean silence.
-                    // Saturating sides only: totals wrap nothing anymore.
+                    // Any movement resets the clock. Only exactly-equal totals
+                    // mean silence.
                     if now.uplink != previous.uplink || now.downlink != previous.downlink {
                         lastAdvance = ProcessInfo.processInfo.systemUptime
                         fired = false
                     }
                 } else {
-                    // First successful reading: the stall clock starts at
-                    // first data, not at start(). A metrics endpoint that
-                    // is still coming up must not read as a stall before
-                    // it ever answered.
+                    // Stall clock starts at first data, not at start.
                     lastAdvance = ProcessInfo.processInfo.systemUptime
                 }
                 last = now
@@ -560,10 +483,8 @@ public final class XrayTrafficWatchdog: @unchecked Sendable {
 
 extension Xray {
 
-    /// Starts a stall watchdog over the metrics endpoint on `port`: same
-    /// listener `trafficMonitor` reads, so the port must be assembled in
-    /// (see `metricsPort`). Slow endpoints get their own budget instead
-    /// of the 5s monitor default.
+    /// Starts a stall watchdog over the metrics endpoint on `port`. The
+    /// port must be assembled in (see `metricsPort`).
     public func trafficWatchdog(
         port: Int,
         host: String = "127.0.0.1",
@@ -576,10 +497,7 @@ extension Xray {
     }
 }
 
-// Saturating sum of counters: clamps at `Int64.max` instead of
-// wrapping. A wrapped total turns negative, which the watchdog reads
-// as a restart (fresh traffic) and a dashboard reads as a drop.
-// Saturation keeps the series monotonic so both stay truthful.
+// Saturating sum: clamps at `Int64.max` instead of wrapping.
 private func saturatingSum(_ values: [Int64]) -> Int64 {
     values.reduce(0) { total, next in
         let (sum, overflow) = total.addingReportingOverflow(next)
@@ -587,9 +505,8 @@ private func saturatingSum(_ values: [Int64]) -> Int64 {
     }
 }
 
-// Seconds to nanoseconds for `Task.sleep(nanoseconds:)`, the sleep that
-// goes back to iOS 13 (`Task.sleep(for:)` needs iOS 16). Same clamp as
-// the session's copy: negatives become zero, absurd values saturate.
+// Seconds to nanoseconds for `Task.sleep(nanoseconds:)`. Clamped like the
+// session copy.
 private func trafficSleepNanoseconds(_ seconds: TimeInterval) -> UInt64 {
     UInt64(min(max(seconds, 0), 1e9) * 1_000_000_000)
 }
@@ -598,8 +515,7 @@ private func trafficSleepNanoseconds(_ seconds: TimeInterval) -> UInt64 {
 
 private struct VarsPayload: Decodable {
     var stats: VarsStats?
-    /// The key the engine publishes probe results under, plainly absent when
-    /// no `observatory` section was assembled.
+    /// Engine probe key, absent when no `observatory` section was assembled.
     var observatory: [String: VarsProbe]?
 }
 
@@ -621,19 +537,14 @@ private struct VarsCounter: Decodable {
     }
 
     init(from decoder: any Decoder) throws {
-        // Clamp, don't fail: one counter past Int64.max (or briefly a
-        // non-number mid-rotation) must not kill the whole snapshot.
-        // Every other tag still reports. Absent stays zero as before.
+        // Clamp, never fail: one bad counter must not kill the snapshot.
         let container = try decoder.container(keyedBy: CodingKeys.self)
         uplink = (try? container.decodeIfPresent(Int64.self, forKey: .uplink)) ?? 0
         downlink = (try? container.decodeIfPresent(Int64.self, forKey: .downlink)) ?? 0
     }
 }
 
-/// Field spellings come straight from the engine's protobuf JSON tags:
-/// `alive`, `delay`, `last_error_reason`, `last_seen_time`, `last_try_time`,
-/// all `omitempty`, so timestamps are in milliseconds since epoch and bools
-/// may be absent when false.
+/// Engine probe field spellings. Timestamps are milliseconds since epoch.
 private struct VarsProbe: Decodable {
     var alive: Bool?
     var delay: Int64?
@@ -651,30 +562,23 @@ private struct VarsProbe: Decodable {
         )
     }
 
-    /// A non-positive delay means the probe never completed; nil reads
-    /// better than zero as "no successful probe on record".
+    /// A non-positive delay means no successful probe on record.
     private var normalizedDelay: Int64? {
         guard let delay, delay > 0 else { return nil }
         return delay
     }
 
-    /// Engine timestamps are milliseconds since epoch; anything nonsensical
-    /// (negative, zero) means "no data yet", so nil is the honest answer.
+    /// Engine timestamps are milliseconds since epoch. Non-positive means
+    /// no data yet.
     private static func date(_ milliseconds: Int64) -> Date? {
         guard milliseconds > 0 else { return nil }
         return Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
     }
 }
 
-/// Restart-proof data usage for one session. Feed it snapshots from
-/// a `XrayTrafficMonitor` and it accumulates the real user traffic.
-/// It counts outbound-side `uplink`/`downlink` only, never the doubled
-/// inbound+outbound totals. The first snapshot after a `reset` only
-/// sets the baseline; an engine restart in between reads as fresh
-/// traffic, never a negative spike. Owned by `XraySession` (see
-/// `XraySession.usage`), which resets it on every successful start,
-/// so the numbers always belong to the running session. Seed it from
-/// your own persisted counters only if you want cross-session totals.
+/// Restart-proof data usage for one session. Counts outbound-side
+/// `uplink`/`downlink` only. The first snapshot after `reset` sets the
+/// baseline; an engine restart reads as fresh traffic. Thread-safe.
 public final class XrayDataUsage: @unchecked Sendable {
     private let lock = NSLock()
     private var baseline: XrayTrafficSnapshot?
@@ -683,7 +587,7 @@ public final class XrayDataUsage: @unchecked Sendable {
 
     public init() {}
 
-    /// Adds one poll. Thread-safe; call from your poll loop.
+    /// Adds one poll. Thread-safe.
     public func advance(_ snapshot: XrayTrafficSnapshot) {
         lock.withLock {
             if let previous = baseline {
@@ -697,9 +601,9 @@ public final class XrayDataUsage: @unchecked Sendable {
         }
     }
 
-    /// Bytes uploaded this session (outbound side, the real number).
+    /// Bytes uploaded this session (outbound side).
     public var usedUp: Int64 { lock.withLock { up } }
-    /// Bytes downloaded this session (outbound side, the real number).
+    /// Bytes downloaded this session (outbound side).
     public var usedDown: Int64 { lock.withLock { down } }
     /// `usedUp + usedDown`, saturating instead of trapping.
     public var usedTotal: Int64 {
@@ -709,9 +613,7 @@ public final class XrayDataUsage: @unchecked Sendable {
         }
     }
 
-    /// Clears the counters and the baseline. The session calls this on
-    /// every successful start; call it yourself only to discard the
-    /// running session's numbers early.
+    /// Clears the counters and the baseline.
     public func reset() {
         lock.withLock {
             baseline = nil
@@ -720,14 +622,10 @@ public final class XrayDataUsage: @unchecked Sendable {
         }
     }
 }
-// Value factories for metrics, observatory, and the monitor. Ports are
-// checked here; snapshots, deltas, and usage are read-models from the
-// engine and need no factories.
+// Value factories for metrics, observatory, and the monitor.
 extension Xray {
-    /// Builds a metrics section by hand, for raw documents and
-    /// transforms. The tag labels the section only (the engine keys
-    /// counters by inbound/outbound tag); the normal path is
-    /// `options(metricsPort:)`, which always wires the default tag.
+    /// Builds a metrics section by hand, for raw documents and transforms.
+    /// The normal path is `options(metricsPort:)`.
     public func metrics(tag: String = "XrayMetrics", port: Int) throws -> XrayMetrics {
         try Self.validPort(port, name: "metrics")
         return XrayMetrics(tag: tag, port: port)
@@ -754,8 +652,7 @@ extension Xray {
         )
     }
 
-    /// Go duration syntax (`ParseDuration`): a sign-optional run of
-    /// number+unit pairs like `30s`, `1m30s`, or `500ms`.
+    /// Go duration syntax (`ParseDuration`).
     private static func isGoDuration(_ text: String) -> Bool {
         text.range(of: #"^[+-]?(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$"#, options: .regularExpression) != nil
     }

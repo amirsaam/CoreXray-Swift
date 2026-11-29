@@ -1,7 +1,6 @@
 import Foundation
 
-// Age key generation for encrypted subscription feeds. One call, no
-// validation is needed. The Kit layer (`Kit/Keys.swift`) only names it.
+// Age key generation for encrypted subscription feeds.
 
 internal final class KeyCalls {
     /// Never instantiated: all members are static.

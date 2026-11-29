@@ -1,13 +1,10 @@
 import Foundation
 
-// Network measurements the engine offers: per-server latency. Port discovery
-// lives in `Ports.swift`; the wire encoding lives in `Calls/PingCalls.swift`.
-// All validation happens here, before anything crosses the bridge.
+// Per-server latency measurement. Validated here before crossing the bridge.
 
-/// One server to measure: its own compact Xray JSON plus the tag of the
-/// outbound inside it that the request uses. The JSON needs only its
-/// `outbounds`. Nothing else is read. A nil tag lets the
-/// engine choose: the outbound tagged `"proxy"`, else the first one.
+/// One server to measure: compact Xray JSON holding its `outbounds` and the
+/// tag of the outbound the request uses. Nil tag selects `"proxy"` if
+/// present, else the first outbound.
 ///
 /// ```swift
 /// Xray.shared.pingTarget(
@@ -32,26 +29,21 @@ public struct XrayPingTarget: Encodable, Sendable {
 
 /// Measurement result for one target of `Xray.shared.ping`.
 public struct XrayPingResult: Decodable, Sendable {
-    /// Whether a full request completed through the outbound inside the
-    /// timeout.
+    /// True when a full request completed inside the timeout.
     public let succeeded: Bool
 
-    /// Milliseconds from request start to completion. Zero when the
-    /// request failed: the engine reports its own sentinels (10000 for
-    /// timeouts, 11000 for routing failures) in `delay`, which are
-    /// engine internals, not measurements. They are normalized
-    /// away here and the reason stays in `failureReason`.
+    /// Milliseconds from request start to completion. Zero on failure:
+    /// engine sentinels (10000 for timeouts, 11000 for routing failures)
+    /// normalize to zero; the reason stays in `failureReason`.
     public let latencyMilliseconds: Int
 
-    /// The engine's failure reason when `succeeded` is false. Timeouts
-    /// read as context-deadline errors, refused routes as transport
-    /// errors, so the two are told apart here even though both report a
-    /// zero latency.
+    /// Engine failure reason when `succeeded` is false. Timeouts read as
+    /// context-deadline errors and refused routes as transport errors.
     public let failureReason: String?
 
-    /// Synthesized locally when the engine's answer for one target of
-    /// a batch does not parse. The slot still answers its target. Public
-    /// so fakes can answer ping calls without a running engine.
+    /// Synthesized locally when one target answer does not parse. The slot
+    /// still answers its target. Public so fakes can answer without a
+    /// running engine.
     public init(succeeded: Bool, latencyMilliseconds: Int, failureReason: String?) {
         self.succeeded = succeeded
         self.latencyMilliseconds = latencyMilliseconds
@@ -74,9 +66,7 @@ public struct XrayPingResult: Decodable, Sendable {
     }
 }
 
-/// Knobs for `Xray.shared.ping`. Defaults suit a quick server list; raise the
-/// timeout for slow networks, point `testURL` at your own endpoint for
-/// representative routing.
+/// Knobs for `Xray.shared.ping`.
 public struct XrayPingOptions: Sendable {
     /// Whole-batch deadline in seconds.
     public var timeoutSeconds: Int
@@ -95,16 +85,13 @@ public struct XrayPingOptions: Sendable {
 
 extension Xray {
     /// Measures connect latency, opening one engine connection per target.
-    /// Same idea as the native Xray apps: each measurement completes a full
-    /// HTTP request through the outbound. Success confirms routing and TLS
-    /// handshakes complete. Blocks until every request
-    /// finishes or the deadline passes.
+    /// Each measurement completes a full HTTP request; success confirms
+    /// routing and TLS complete. Blocks until all finish or the deadline
+    /// passes.
     ///
-    /// The engine measures in an isolated instance of its own, so it must be
-    /// stopped first. Measuring while running throws `.invalidInput`
-    /// instead of the engine's refusal. The stopped check happens at call
-    /// time: a start racing the call still fails at the engine.
-    /// At most five targets per call.
+    /// Requires the engine stopped; measuring while running throws
+    /// `.invalidInput`. Checked at call time, so a racing start still fails
+    /// at the engine. At most five targets per call.
     public func ping(_ targets: [XrayPingTarget], options: XrayPingOptions? = nil) throws -> [XrayPingResult] {
         guard !targets.isEmpty else {
             throw XrayError.invalidInput("ping needs at least one target")
@@ -113,13 +100,10 @@ extension Xray {
         guard targets.count <= 5 else {
             throw XrayError.invalidInput("ping measures at most 5 targets at once; split larger pools into batches")
         }
-        // Batch inputs are checked before touching the engine: a blank
-        // target poisons the whole batch. Results are positional,
-        // result[i] answers target[i]), so it fails here with its index
-        // instead of somewhere inside the engine's converter. An empty
-        // tag is a different mistake: nil means "the default outbound",
-        // "" matches no outbound, so "" fails instead of measuring the
-        // wrong thing.
+        // Inputs are checked before touching the engine. Results stay
+        // positional: result[i] answers target[i]. Empty config fails with
+        // its index; empty tag fails because "" matches no outbound while
+        // nil selects the default.
         for (index, target) in targets.enumerated() {
             guard !target.config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw XrayError.invalidInput("ping target at index \(index) has an empty config")
@@ -147,7 +131,7 @@ extension Xray {
 }
 
 // Value factories for ping inputs. The timeout is checked here so a bad
-// value fails before the engine is even stopped.
+// value fails before the engine stops.
 extension Xray {
     public func pingTarget(config: String, outboundTag: String? = nil) -> XrayPingTarget {
         XrayPingTarget(config: config, outboundTag: outboundTag)

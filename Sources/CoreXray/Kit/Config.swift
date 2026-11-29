@@ -1,8 +1,7 @@
 import Foundation
 
-// A complete Xray configuration as it travels: JSON text you already have, or
-// the output of share-link conversion. A pure value; running it belongs to
-// `XraySession`, which is the single owner of engine side effects.
+// Complete Xray configuration as it travels: JSON text or share-link
+// conversion output. Pure value; running belongs to `XraySession`.
 
 /// What a session can start from: JSON you already have, or share
 /// links that still need converting.
@@ -14,18 +13,15 @@ public enum XrayConfigSource: Sendable {
     case shareLinks(String)
 }
 
-/// A complete Xray configuration as it travels: JSON text you already
-/// have, or the output of share-link conversion. A pure value; running
-/// it belongs to `XraySession`, the single owner of engine side effects.
+/// A complete Xray configuration as it travels: JSON text or share-link
+/// conversion output. Pure value; running belongs to `XraySession`.
 public struct XrayConfig: Sendable {
     /// The configuration as JSON text, ready to hand to a session (or to
     /// persist or edit between calls).
     public var json: String
 
-    /// Builds a configuration from raw Xray JSON text. No validation
-    /// happens here; call `validate()` to have the engine confirm it
-    /// parses and builds. Public so test fakes can vend canned documents
-    /// through the protocol without a throwaway session.
+    /// Builds a configuration from raw Xray JSON text. No validation here;
+    /// call `validate()` to have the engine check it.
     public init(json: String) {
         self.json = json
     }
@@ -33,11 +29,9 @@ public struct XrayConfig: Sendable {
     /// Builds a configuration from proxy share links: one `vless://`,
     /// `trojan://`, `ss://`, `socks://`, or `hysteria2://` link, many
     /// newline-separated, a base64 blob of those, or an Age-encrypted
-    /// export (with `ageSecret`). Verified against the bundled engine:
-    /// `vmess://`, `wireguard://`, and `{"outbounds":[...]}` JSON blobs are
-    /// dropped by its converter, so a feed of only those
-    /// throws `XrayError` ("no valid outbound found"). Entries the
-    /// engine cannot build are dropped; if nothing survives, throws.
+    /// export (with `ageSecret`). The engine drops `vmess://`,
+    /// `wireguard://`, and `{"outbounds":[...]}` JSON blobs, so a feed of
+    /// only those throws `XrayError` with no surviving outbound.
     internal init(shareLinks: String, ageSecret: String? = nil) throws {
         self.json = try ConfigCalls.convert(shareLinks: shareLinks, ageSecret: ageSecret)
     }
@@ -48,22 +42,10 @@ public struct XrayConfig: Sendable {
         try ConfigCalls.links(from: json)
     }
 
-    /// Validates this configuration with the engine without starting
-    /// anything. The thrown `XrayError` carries the engine's parser
-    /// complaint. It rejects bad user input without launching.
-    /// The check runs inside the engine, so it needs the engine
-    /// stopped. While running, use `validateOffline()` instead. The
-    /// launch-time geo gate also runs first, so a document whose
-    /// `geosite:`/`geoip:` files are missing fails here the same way it
-    /// would fail at `start`, instead of validating green and then
-    /// refusing to launch.
-    ///
-    /// The engine check runs against an env-less copy of the document:
-    /// the engine applies document `env` to the process on check and
-    /// never clears it, so sending the full text would contaminate the
-    /// process (and a later launch) with this document's variables. The
-    /// verdict is identical; only the side effect is skipped. The geo
-    /// gate above already ran on the full document, including its env.
+    /// Validates with the engine without starting. Requires the engine
+    /// stopped; use `validateOffline()` while running. Runs the geo gate
+    /// first, then checks an env-less copy so document `env` does not leak
+    /// into the process. Throws the engine parser complaint as `XrayError`.
     public func validate() throws {
         if let data = json.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(XrayJSONValue.self, from: data),
@@ -78,9 +60,8 @@ public struct XrayConfig: Sendable {
         try ConfigCalls.check(json: json)
     }
 
-    /// Async variant of `validate()`: same geo gate plus the same engine
-    /// check, but the lane wait suspends instead of parking a pool thread.
-    /// Like the sync variant it checks an env-less copy (see above).
+    /// Async variant of `validate()`: same geo gate and env-less check.
+    /// The lane wait suspends instead of parking a pool thread.
     internal func validateAsync() async throws {
         if let data = json.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(XrayJSONValue.self, from: data),
@@ -95,20 +76,11 @@ public struct XrayConfig: Sendable {
         try await ConfigCalls.checkAsync(json: json)
     }
 
-    /// Checks the document's structure without touching the engine, so
-    /// it works while the engine runs. Verifies the text parses to a
-    /// JSON object, and that every inbound and outbound carries the
-    /// non-empty `protocol` the engine requires. `tag` is intentionally
-    /// not required: untagged entries launch fine (the engine invents an
-    /// identity), and demanding one would reject documents the engine
-    /// accepts. Unknown top-level sections are ignored, exactly like the
-    /// engine ignores them (verified against the bundled core): only
-    /// shape is checked here, never vocabulary. The `reverse` section is
-    /// the one exception: the engine removed the legacy reverse portal
-    /// and rejects the section outright, so this check rejects it too
-    /// instead of green-lighting a document the engine refuses.
-    /// Semantics, unknown protocols and bad addresses still need the
-    /// engine's own `validate()`.
+    /// Checks structure without touching the engine, so it works while the
+    /// engine runs. Requires a JSON object with non-empty `protocol` on
+    /// every inbound and outbound. `tag` is not required; unknown top-level
+    /// sections are ignored; `reverse` is rejected because the engine
+    /// rejects it. Semantics still need `validate()`.
     public func validateOffline() throws {
         let decoded: XrayJSONValue
         do {
@@ -124,11 +96,9 @@ public struct XrayConfig: Sendable {
 
     // MARK: - Offline structure gate
 
-    /// Shape-checks a decoded document: entry arrays where the engine
-    /// reads arrays, and a non-empty `protocol` on every inbound and
-    /// outbound entry. Unknown top-level sections are ignored on purpose
-    /// (see `validateOffline`); `reverse` is rejected because the engine
-    /// errors on it explicitly instead of ignoring it.
+    /// Shape-checks a decoded document: entry arrays where the engine reads
+    /// arrays, non-empty `protocol` on every entry. Ignores unknown sections;
+    /// rejects `reverse` because the engine rejects it.
     private static func checkStructure(of dict: XrayJSONObject) throws {
         if dict["reverse"] != nil {
             throw XrayError.invalidInput(
@@ -157,15 +127,11 @@ public struct XrayConfig: Sendable {
 
 extension Xray {
 
-    /// Unwraps a provider's Age-encrypted subscription export: text
-    /// starting with the Age armor header is decrypted with `ageSecret`,
-    /// and any other text comes back unchanged. It does not parse links
-    /// and does not base64-decode. The result goes to
-    /// `XrayConfig(shareLinks:ageSecret:)`, which accepts a single link,
-    /// many newline-separated links, or a base64 blob of those. It does
-    /// not accept `{"outbounds":[...]}` JSON blobs: the engine's
-    /// converter drops those, so full documents go to
-    /// `Xray.shared.configuration(.json(...))` instead.
+    /// Unwraps an Age-encrypted subscription export: armor-header text is
+    /// decrypted with `ageSecret`, other text returns unchanged. Does not
+    /// parse links or base64-decode. The result fits
+    /// `XrayConfig(shareLinks:ageSecret:)`; full `{"outbounds":[...]}`
+    /// documents go to `Xray.shared.configuration(.json(...))` instead.
     public func decodeSubscription(_ text: String, ageSecret: String? = nil) throws -> String {
         try ConfigCalls.decodeText(text, ageSecret: ageSecret)
     }

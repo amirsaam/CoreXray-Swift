@@ -1,9 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Every user-constructed value has a factory twin on the shared instance.
-// These tests pin the twins: same defaults as the inits, validation where
-// a rule exists.
+// Factory twins on the shared instance: same defaults and validation.
 
 final class FactoryTests: XCTestCase {
     private let shared = Xray.shared
