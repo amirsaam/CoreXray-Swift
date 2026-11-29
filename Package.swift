@@ -1,7 +1,7 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
-// The nightly workflow (.github/workflows/update-libxray.yml) keeps the two
+// The nightly workflow (.github/workflows/core-update.yml) keeps the two
 // lines below in lockstep with the latest XTLS/libXray release: the URL of
 // upstream's libxray-apple-cgo.zip asset and the SHA-256 of its bytes.
 // SwiftPM downloads that zip, verifies the checksum, unpacks LibXray.xcframework
@@ -26,6 +26,7 @@ let package = Package(
         .target(
             name: "CoreXray",
             dependencies: ["LibXray"],
+            resources: [.process("Resources")],
             linkerSettings: [
                 .linkedFramework("Security"),
                 .linkedLibrary("resolv")

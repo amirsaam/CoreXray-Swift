@@ -101,13 +101,16 @@ public struct XrayConfig: Sendable {
         try Self.checkStructure(of: dict)
     }
 
-    /// The top-level sections the engine parses. The list stays pinned to the section
-    /// map in the bundled libXray's `infra/conf` loader, not to the
-    /// Xray-core HEAD the list may have grown in since. Anything else
-    /// is a typo the engine would reject at launch.
+    /// The top-level sections the engine parses, pinned to the bundled
+    /// libXray's `infra/conf` loader. `reverse` is deliberately absent:
+    /// the engine removed the legacy reverse portal ("migrated to VLESS
+    /// Reverse Proxy") and rejects the section, so offline validation
+    /// rejects it too instead of green-lighting a document the engine
+    /// refuses. Anything else outside this list is a typo the engine
+    /// would reject at launch.
     private static let knownSections: Set<String> = [
         "log", "metrics", "stats", "observatory", "dns", "fakedns",
-        "inbounds", "outbounds", "routing", "policy", "reverse",
+        "inbounds", "outbounds", "routing", "policy",
         "transport", "api", "script", "env", "remarks",
     ]
 

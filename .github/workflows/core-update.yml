@@ -24,6 +24,9 @@ jobs:
   propose:
     name: Check upstream and open a PR
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -126,7 +129,9 @@ jobs:
             echo
             echo "- \`Package.swift\`: url + SHA-256 checksum (two lines, nothing else)."
             echo "- Suggested epoch for the release tag: \`${epoch}\`, as in \`${epoch}.<swift-major>.<swift-minor>\`."
-            echo "- The CI workflow builds and tests this branch like any other PR."
+            echo "- This workflow's verify job builds and tests the bumped pin on macOS,"
+            echo "  including the apiVersion tripwire (the PR's own Checks stay empty:"
+            echo "  GitHub does not run workflows for token-opened PRs)."
             echo
             echo "Merging this PR does **not** release anything. To release after merge,"
             echo "cut the tag by hand (see README \"Versioning and core updates\")."
@@ -142,3 +147,23 @@ jobs:
             printf 'Upstream %s release notes for %s follow below.\n\n%s\n' "${src}" "${TAG}" "${notes}" >> /tmp/pr-body.md
           fi
           gh pr create --head "${branch}" --base main --title "Core ${TAG}" --body-file /tmp/pr-body.md
+
+  verify:
+    # The suite runs here, inside the bump workflow. PRs opened with
+    # GITHUB_TOKEN do not trigger push/pull_request workflows (GitHub
+    # limitation), so without this job a new engine binary would merge
+    # with no build or test run behind it.
+    name: Build and test the bumped pin
+    needs: propose
+    if: needs.propose.outputs.changed == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: core/v${{ needs.propose.outputs.version }}
+
+      - name: Build
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test
+        run: swift test -Xswiftc -warnings-as-errors

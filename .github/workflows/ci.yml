@@ -15,10 +15,22 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build
-        run: swift build
+        run: swift build -Xswiftc -warnings-as-errors
 
       - name: Test
-        run: swift test
+        run: swift test -Xswiftc -warnings-as-errors
+
+  tvos-availability:
+    # tvOS is a declared platform but nothing ever built it. This job keeps
+    # that promise: a missing tvOS slice in the downloaded xcframework or a
+    # non-tvOS API use fails here instead of in a consumer's project.
+    name: Build for tvOS Simulator
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build for tvOS Simulator
+        run: xcodebuild build -scheme CoreXray-Swift -destination 'generic/platform=tvOS Simulator' CODE_SIGNING_ALLOWED=NO
 
   ios-availability:
     # The macOS build above cannot see iOS availability: an iOS 16-only

@@ -886,6 +886,23 @@ final class HardeningTests: XCTestCase {
         try session.stop()
     }
 
+    // MARK: - Audit R11: offline section list parity with the engine
+
+    func testOfflineSectionListMatchesEngine() throws {
+        // Every section validateOffline knows must survive the engine's own
+        // check, or the list drifted from the bundled core. Shapes mirror
+        // what the factories emit.
+        let doc = """
+        {"log":{"loglevel":"warning"},\
+        "metrics":{"tag":"m","listen":"127.0.0.1:18081"},"stats":{},\
+        "observatory":{"subjectSelector":["proxy"],"probeURL":"https://www.google.com/generate_204","probeInterval":"1m"},\
+        "dns":{},"fakedns":[{"ipPool":"198.18.0.0/16","poolSize":512}],\
+        "inbounds":[],"outbounds":[{"tag":"proxy","protocol":"freedom"}],\
+        "routing":{"rules":[]},"policy":{"system":{"statsInboundUplink":true}},\
+        "transport":{},"api":{"tag":"api"},"script":{},"env":{},"remarks":"parity"}
+        """
+        try XrayConfig(json: doc).validate()
+    }
 }
 
 // A feed that answers headers plus one byte, then hangs forever: the idle

@@ -5,8 +5,9 @@ you never need anything in here. See `README.md` and `Examples/`.
 
 ## Ground rules
 
-- CI must be green. Every push and PR runs `swift build` with zero warnings,
-  the full `swift test` suite, and the iOS Simulator availability build.
+- CI must be green. Every push and PR runs `swift build` and `swift test`
+  with `-Xswiftc -warnings-as-errors`, plus the iOS and tvOS Simulator
+  availability builds.
 - Clean-break versioning: no `@available` shims, no deprecated aliases. A
   rename removes the old name; consumers pin with `.upToNextMinor` so Swift
   patches flow without surprises.
@@ -27,8 +28,10 @@ How a new core reaches consumers:
    the original collapsed below (translation is best-effort; if it fails the
    original goes in with a notice). Those notes are what tells you whether
    the Swift layer needs changes.
-2. CI builds and tests the PR like any other, including the tripwire
-   asserting the engine still answers our `apiVersion: 3` envelope.
+2. This workflow's verify job builds and tests the bumped pin on macOS,
+   including the tripwire asserting the engine still answers our
+   `apiVersion: 3` envelope. (The PR's own Checks stay empty: GitHub does
+   not run workflows for token-opened PRs.)
 3. If the Swift layer needs changes, commit them onto the branch; if not,
    merge as-is.
 4. Merging changes nothing for consumers. No tag, no release, no automation
@@ -57,6 +60,17 @@ keeps the `v` prefix (`v261031.1.0`); the tag itself is bare.
 A Swift-only release (same core) skips the PR flow entirely: push the Swift
 changes, then tag `<same-epoch>.<major>.<minor+1>`, or `<major+1>.0` for a
 breaking reshape. The PR moves the pin. The tag freezes it. The release names it.
+
+Before tagging a release that touches the engine path, verify on hardware
+once (simulators cannot do this):
+
+- TUN descriptor: start with `tun(fileDescriptor:)`, stop, then start a TUN
+  document without a descriptor. The second launch must create its own
+  interface, proving no stale fd leaks across launches.
+- `providerFileDescriptor(from:)` on the current iOS release: the key path
+  is private and can break per OS. If it broke, the release waits for a fix.
+- tvOS Simulator build exists in CI, but first launch on a real tvOS device
+  after any core bump.
 
 You can also trigger the check from the Actions tab with workflow_dispatch
 if you want the newest engine before the next midnight.

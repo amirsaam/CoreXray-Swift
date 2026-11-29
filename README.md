@@ -88,7 +88,7 @@ Pick Up To Next Minor Version in Xcode's requirement dropdown (or write
 
 So `261031.1.0` means core 26.10.31 with Swift code 1.0. The trailing pair
 is a fingerprint of the Swift code only: if the core moves but the Swift
-layer is untouched, the numbers carry over, `26115.1.0` following
+layer is untouched, the numbers carry over, `260115.1.0` following
 `261031.1.0` tells you the Swift code is unchanged. A Swift change on the
 same core bumps the tail instead: `261031.1.0` → `261031.1.1`.
 
@@ -214,13 +214,13 @@ try Xray.shared.proxyConfiguration(
     remarks: "main",     // label stored in the document; nil omits it
     socksPort: 10808,    // socks entry on 127.0.0.1; nil drops it
     httpPort: nil,       // set to add an HTTP entry on 127.0.0.1
+    dnsRelay: true,      // local DNS door on 127.0.0.1; false drops it
     routing: nil,        // the routing section; nil leaves conversion output alone
     dns: nil,            // verbatim dns section; nil leaves it out
     log: nil,            // verbatim log section; nil leaves it out
-    credentials: nil,   // guards the SOCKS entry; nil leaves it open
-    environment: nil,   // merged into the document's env
-    geoCheck: true,     // fail when referenced geo files are missing
-    dnsRelay: true      // local DNS door on 127.0.0.1; false drops it
+    credentials: nil,    // guards the SOCKS entry; nil leaves it open
+    environment: nil,    // merged into the document's env
+    geoCheck: true       // fail when referenced geo files are missing
 )
 
 // Full control: tune the assembly, then assemble it.
@@ -230,7 +230,7 @@ assembly.routing = Xray.shared.routing(rules: [...])
 assembly.metricsPort = 24242          // adds XrayMetrics listener + stats + policy
 assembly.observatory = try Xray.shared.observatory(subjectSelector: ["proxy"])
 assembly.environment = ["xray.location.asset": dir]  // merged into the document's env
-assembly.credentials = try Xray.shared.credentials(username: "u", password: "p")  // guards the SOCKS entry
+assembly.credentials = Xray.shared.credentials(username: "u", password: "p")  // guards the SOCKS entry
 assembly.geoCheck = true  // fail assemble() when referenced geo files are missing (default)
 assembly.tun = try Xray.shared.tun(name: "utun7", fileDescriptor: fd)
 assembly.patch = { $0["log"] = ["loglevel": "warning"] }  // sees the final document: overrules everything above
@@ -265,7 +265,7 @@ Three promises hold for every assembly:
   way to lose the real server, so don't put one there.
 - Destinations are logical, not tags: `.proxy` resolves to the converted
   outbound's real tag (assigned `"proxy"` if it had none), `.direct` /
-  `.block` / `.dnsOut` (which routes to the engine's own `dns-out` outbound)
+  `.block` / `.dns` (which routes to the engine's own `dns-out` outbound)
   resolve to standard outbounds added automatically when
   referenced but missing, and `.custom("tag")` passes a tag through verbatim
   for outbounds you provide yourself. Sending traffic to `.proxy` when the
