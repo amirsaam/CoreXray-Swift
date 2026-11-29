@@ -165,16 +165,17 @@ app process has gigabytes. Do all networking there, write finished
 `.dat` files to the group container, and let the provider only map and
 read them.
 
-Cap the Go heap from your side. The Go runtime honors `GOMEMLIMIT`
-from the process environment at startup, and the provider can `setenv`
-it before the first engine call. The runtime initializes lazily on
-first use. Account it: Go heap plus unmarshalled geo plus provider
-overhead must stay under 50. Upstream suggests leaving ~20 MiB for the
-running proxy on top of startup peak, so `GOMEMLIMIT=32MiB` is a sane
-starting point. Then measure. It will not stop a leak, but it turns
-unbounded growth into early, explicable failures instead of silent
-jetsam kills. This is standard Go behavior, not package API. Set it in
-`init()`.
+The engine caps itself on iOS and tvOS: libXray pins the heap around
+30 MiB with aggressive GC at the first `runXray`, and your own
+`setenv("GOMEMLIMIT=...")` does not move it. So there is nothing to tune
+here, only to fit inside: Go heap plus unmarshalled geo plus provider
+overhead must stay under 50. The same cap does not cover the calls
+before the first launch (`ping`, `validate`, geo inventory): keep those
+off the provider, or at least off giant databases. Upstream suggests leaving
+~20 MiB for the running proxy on top of startup peak. Then measure with
+`os_proc_available_memory()`, not with a setting. It will not stop a leak,
+but knowing the ceiling turns unbounded growth into early, explicable
+failures instead of silent jetsam kills.
 
 Watch headroom instead of guessing. `os_proc_available_memory()` inside
 the provider tells you what jetsam will allow right now. Sample it
