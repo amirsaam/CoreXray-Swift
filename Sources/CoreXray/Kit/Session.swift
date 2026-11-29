@@ -430,7 +430,7 @@ public final class XraySession: @unchecked Sendable {
             try Self.checkGeoAssets(in: dict)
         }
         let text = try EngineTransport.serialize(.object(dict))
-        log("assembled configuration (\(text.count) bytes)")
+        log("assembled configuration (\(text.utf8.count) bytes)")
         return XrayConfig(json: text)
     }
 
@@ -458,7 +458,7 @@ public final class XraySession: @unchecked Sendable {
         let process = Self.currentProcessGeneration()
         let dict = documentDict(from: config.json)
         if let dict { clearStaleTunDescriptorIfNeeded(for: dict) }
-        log("launching engine (\(config.json.count) bytes of configuration)")
+        log("launching engine (\(config.json.utf8.count) bytes of configuration)")
         try LifecycleCalls.launch(config.json)
         if generation == currentGeneration() && process == Self.currentProcessGeneration() {
             if let dict { recordLogPaths(from: dict) }
@@ -490,7 +490,7 @@ public final class XraySession: @unchecked Sendable {
         let process = Self.currentProcessGeneration()
         let dict = documentDict(from: json)
         if let dict { clearStaleTunDescriptorIfNeeded(for: dict) }
-        log("launching engine from raw JSON (\(json.count) bytes)")
+        log("launching engine from raw JSON (\(json.utf8.count) bytes)")
         try LifecycleCalls.launch(json)
         if generation == currentGeneration() && process == Self.currentProcessGeneration() {
             if let dict { recordLogPaths(from: dict) }
@@ -769,6 +769,30 @@ public final class XraySession: @unchecked Sendable {
         try? stop()
     }
 
+    /// Parks the settle-first cleanup for a timed-out or cancelled deadline
+    /// start: waits for the waiter to finish whatever step it is in, then
+    /// stops what it launched, but only when nothing newer began since, on
+    /// this session or any other. The waiter handle is read under the box
+    /// lock and awaited outside it; the epochs are read after it settles.
+    /// A waiter that failed in build or replace never launched, so the
+    /// guard below stands down. When the session itself is already gone,
+    /// the process-wide fallback reaps instead of leaking the orphan.
+    private func parkCompensatingStop(_ box: DeadlineRaceBox) {
+        Task.detached { [weak self, box] in
+            let waiter: Task<Void, Never>? = box.lock.withLock { box.waiter }
+            _ = await waiter?.value
+            let (generation, process, launched) = box.lock.withLock {
+                (box.attemptGeneration, box.attemptProcess, box.didAttemptLaunch)
+            }
+            guard launched, let generation, let process else { return }
+            if let self {
+                self.stopIfCurrent(generation: generation, process: process)
+            } else {
+                Self.compensatedStop(process: process)
+            }
+        }
+    }
+
     /// Every start replaces: the engine holds one instance per process
     /// and launching over a live one throws, so a running instance is
     /// stopped first. Safe to call idle. The stop is skipped when
@@ -796,34 +820,82 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
+    /// Async variant of `replaceRunningInstance`: same replace-first
+    /// semantics, but the probe and the stop suspend instead of parking
+    /// a cooperative-pool thread in the lane. Async start paths use this;
+    /// sync paths keep the blocking variant.
+    private func replaceRunningInstanceAsync() async throws {
+        let running: Bool
+        do {
+            running = try await LifecycleCalls.isRunningAsync()
+        } catch {
+            markStopped()
+            log("engine state probe failed (\(error)); launching without knowing whether an instance runs")
+            return
+        }
+        if running {
+            try await stopAsync()
+        }
+    }
+
+    /// Async variant of `stop()`: same epoch bump and stamps, but the
+    /// lane wait suspends. See `replaceRunningInstanceAsync`.
+    private func stopAsync() async throws {
+        _ = nextGeneration()
+        log("stopping engine")
+        do {
+            try await LifecycleCalls.stopAsync()
+        } catch {
+            markStopped()
+            log("engine stop failed: \(error)")
+            throw error
+        }
+        markStopped()
+        log("engine stopped")
+    }
+
     // MARK: - Async conveniences
 
-    /// Assembles off the calling thread with `options`, then launches
-    /// without blocking it. Logging still runs on the caller's executor
-    /// around the handoff. Starting again replaces a running instance
-    /// first, like the sync variant.
+    /// Assembles on the caller with `options` (build runs synchronously,
+    /// like the sync variant), then replaces and launches without
+    /// blocking: the lane waits suspend instead of parking a thread.
+    /// Logging still runs on the caller's executor around the handoff.
+    /// Starting again replaces a running instance first, like the sync
+    /// variant.
     public func start(
         _ source: XrayConfigSource,
         options: XraySessionOptions? = nil
     ) async throws {
         let config = try build(source, options: options)
-        try replaceRunningInstance()
+        try await replaceRunningInstanceAsync()
         let generation = nextGeneration()
         let process = Self.currentProcessGeneration()
         let dict = documentDict(from: config.json)
         if let dict { clearStaleTunDescriptorIfNeeded(for: dict) }
-        log("launching engine (\(config.json.count) bytes of configuration)")
+        log("launching engine (\(config.json.utf8.count) bytes of configuration)")
         let json = config.json
         let override = launchOverride
         let launchTask = Task.detached {
             if let override {
                 try override(json)
             } else {
-                try LifecycleCalls.launch(json)
+                try await LifecycleCalls.launchAsync(json)
             }
         }
         do {
-            try await launchTask.value
+            try await withTaskCancellationHandler {
+                try await launchTask.value
+                // Awaiting a detached task is not a cancellation point:
+                // without this a cancel during the launch would be
+                // ignored and the call would stamp `connectedSince` as if
+                // nothing happened.
+                try Task.checkCancellation()
+            } onCancel: {
+                Task.detached { [weak self] in
+                    _ = try? await launchTask.value
+                    self?.stopIfCurrent(generation: generation, process: process)
+                }
+            }
         } catch is CancellationError {
             // The detached launch doesn't inherit cancellation, so it
             // may still be settling: park a generation-guarded cleanup
@@ -831,7 +903,9 @@ public final class XraySession: @unchecked Sendable {
             // Stopping before the launch reaches the lane would let the
             // orphan land after us and run forever. A launch that
             // already failed needs no cleanup. The guards stand down on
-            // their own, so only cancellation reaps.
+            // their own, so only cancellation reaps. The `onCancel`
+            // above already parked one; `stopIfCurrent` is epoch-guarded
+            // so a second park stands down harmlessly.
             Task.detached { [weak self] in
                 _ = try? await launchTask.value
                 self?.stopIfCurrent(generation: generation, process: process)
@@ -850,16 +924,51 @@ public final class XraySession: @unchecked Sendable {
     /// Box holding the deadline race's shared state: the timer and the
     /// launch waiter are created on one executor and cancelled from the
     /// cancellation handler on another, and the continuation is resumed
-    /// exactly once from whichever side settles first.
+    /// exactly once from whichever side settles first. The waiter also
+    /// records the attempt's epochs and launched document here once its
+    /// replace-stop has run, so the timer cleanup and the caller's stamp
+    /// both read the same values.
     private final class DeadlineRaceBox: @unchecked Sendable {
         let lock = NSLock()
         var timer: Task<Void, Never>?
         var waiter: Task<Void, Never>?
         var continuation: CheckedContinuation<Void, Error>?
+        /// Set by `onCancel` when the task is cancelled before or during
+        /// the race. The body re-checks it after installing the
+        /// continuation so a pre-cancelled call resumes at once instead
+        /// of hanging past its deadline.
+        var cancelled = false
         /// The launch's own failure, when it lost the race to the
         /// timer: surfacing the engine's complaint beats reporting a
         /// generic timeout for a launch that had already failed.
         var launchError: Error?
+        /// Epochs captured by the waiter after its replace-stop, before
+        /// the launch. Nil until then: a timer that wins before this
+        /// point waits for the waiter to settle and reads them after.
+        var attemptGeneration: Int?
+        var attemptProcess: Int?
+        /// Whether the waiter reached the launch step. A build or replace
+        /// failure means nothing was launched, so the cleanup stands down.
+        var didAttemptLaunch = false
+        /// The launched document's JSON, for the caller's log-path
+        /// adoption on success.
+        var launchedJSON: String?
+    }
+
+    /// Process-wide compensating stop for an orphaned launch whose session
+    /// is already gone. The instance path (`stopIfCurrent`) also guards the
+    /// session epoch, but a released session has no epochs left to check:
+    /// no newer start can come from a dead session, so the process epoch
+    /// alone decides. Runs no logger: there is no session to report to.
+    /// Best effort, like the instance path.
+    private static func compensatedStop(process: Int) {
+        let proceed = processLock.withLock {
+            guard _processGeneration == process else { return false }
+            _processGeneration += 1
+            return true
+        }
+        guard proceed else { return }
+        try? LifecycleCalls.stop()
     }
 
     /// Starts a source like `start(_:options:)`, but gives up if the
@@ -868,9 +977,12 @@ public final class XraySession: @unchecked Sendable {
     /// kills a start that overstays its time budget. A thrown error is
     /// recoverable, a watchdog kill is not.
     ///
-    /// The launch runs detached so the timeout can truly abandon it: a
+    /// The whole attempt runs on the waiter detached below (assemble,
+    /// replace-stop, launch) so the timeout can truly abandon it: a
     /// child task would pin the group until the engine answered, which
-    /// is exactly what the deadline refuses to wait for. If the
+    /// is exactly what the deadline refuses to wait for. The caller only
+    /// parks on the continuation and returns within about `deadline` even
+    /// when the lane is held elsewhere. If the
     /// deadline wins, the orphaned launch is left to settle and then
     /// stopped in the background, but only when nothing newer began
     /// since, so a follow-up start is never killed by a stale timeout.
@@ -884,36 +996,27 @@ public final class XraySession: @unchecked Sendable {
         options: XraySessionOptions? = nil,
         deadline: TimeInterval
     ) async throws {
-        let config = try build(source, options: options)
-        try replaceRunningInstance()
-        // Captured after the replace-stop above: any stop or start
-        // from here on invalidates this attempt's cleanup.
-        let generation = nextGeneration()
-        let process = Self.currentProcessGeneration()
-        let dict = documentDict(from: config.json)
-        if let dict { clearStaleTunDescriptorIfNeeded(for: dict) }
-        log("launching engine (\(config.json.count) bytes of configuration)")
-        let json = config.json
-        let override = launchOverride
-        let launchTask = Task.detached {
-            if let override {
-                try override(json)
-            } else {
-                try LifecycleCalls.launch(json)
-            }
-        }
-        // Race the launch against the deadline with two detached tasks
-        // and a first-wins gate, deliberately not a task group. A group
-        // waits for every child on exit, so a wedged launch would wedge
-        // this call past the deadline: exactly what the deadline exists
-        // to refuse. The loser is abandoned; a timed-out launch settles
-        // on its own and is stopped in the background, but only when
-        // nothing newer began since.
+        // The whole attempt, prelude included, runs on the waiter below
+        // and races the timer: conversion, the replace-stop, the epoch
+        // capture and the launch all count against the deadline, so a lane
+        // held by another call cannot park the caller past its budget.
+        // The caller only parks on the continuation. Race with two
+        // detached tasks and a first-wins gate, deliberately not a task
+        // group. A group waits for every child on exit, so a wedged launch
+        // would wedge this call past the deadline: exactly what the
+        // deadline exists to refuse. The loser is abandoned; a timed-out
+        // launch settles on its own and is stopped in the background, but
+        // only when nothing newer began since.
         let gate = StartRaceGate()
         let box = DeadlineRaceBox()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                box.lock.withLock {
+                // Install the continuation and the racers atomically. When
+                // the task was already cancelled, `onCancel` ran before we
+                // got here: it set `cancelled` but resumed nothing (there
+                // was no continuation yet) and deliberately left the gate
+                // open, so this path still owns the single resume below.
+                let wasCancelled: Bool = box.lock.withLock {
                     box.continuation = continuation
                     box.timer = Task.detached { [weak self] in
                         do {
@@ -922,10 +1025,13 @@ public final class XraySession: @unchecked Sendable {
                             return // The launch won and cancelled us; nothing to do.
                         }
                         gate.settleOnce {
-                            Task.detached { [weak self] in
-                                _ = try? await launchTask.value
-                                self?.stopIfCurrent(generation: generation, process: process)
-                            }
+                            // Settle-first cleanup (see `parkCompensatingStop`):
+                            // wait for the waiter to finish whatever step it
+                            // is in, then stop what it launched, but only
+                            // when nothing newer began since. A build or
+                            // replace failure means nothing launched, so
+                            // there is nothing to stop.
+                            self?.parkCompensatingStop(box)
                             // Prefer the launch's own failure when it
                             // already lost: a timed-out call reporting the
                             // engine's complaint beats a generic timeout.
@@ -934,14 +1040,40 @@ public final class XraySession: @unchecked Sendable {
                                 return box.launchError
                             }
                             continuation.resume(throwing: failure ?? XrayError.timedOut(
-                                "engine start exceeded its deadline and was stopped; check geo assets and listener ports"
+                                "engine start exceeded its deadline; stopping the orphaned launch in the background"
                             ))
                         }
                     }
-                    box.waiter = Task.detached {
+                    box.waiter = Task.detached { [self] in
                         do {
-                            try await launchTask.value
-                            box.lock.withLock { box.timer?.cancel() }
+                            if Task.isCancelled { throw CancellationError() }
+                            let config = try self.build(source, options: options)
+                            if Task.isCancelled { throw CancellationError() }
+                            try await self.replaceRunningInstanceAsync()
+                            // Captured after the replace-stop above: any stop
+                            // or start from here on invalidates this
+                            // attempt's cleanup.
+                            let generation = self.nextGeneration()
+                            let process = Self.currentProcessGeneration()
+                            box.lock.withLock {
+                                box.attemptGeneration = generation
+                                box.attemptProcess = process
+                            }
+                            let dict = self.documentDict(from: config.json)
+                            if let dict { self.clearStaleTunDescriptorIfNeeded(for: dict) }
+                            self.log("launching engine (\(config.json.utf8.count) bytes of configuration)")
+                            let override = self.launchOverride
+                            if Task.isCancelled { throw CancellationError() }
+                            box.lock.withLock { box.didAttemptLaunch = true }
+                            if let override {
+                                try override(config.json)
+                            } else {
+                                try await LifecycleCalls.launchAsync(config.json)
+                            }
+                            box.lock.withLock {
+                                box.timer?.cancel()
+                                box.launchedJSON = config.json
+                            }
                             gate.settleOnce {
                                 box.lock.withLock { box.continuation = nil }
                                 continuation.resume()
@@ -959,15 +1091,35 @@ public final class XraySession: @unchecked Sendable {
                                 continuation.resume(throwing: error)
                             }
                         }
+                        box.lock.withLock { box.waiter = nil }
+                    }
+                    return box.cancelled || Task.isCancelled
+                }
+                if wasCancelled {
+                    box.lock.withLock {
+                        box.timer?.cancel()
+                        box.waiter?.cancel()
+                        box.timer = nil
+                    }
+                    gate.settleOnce {
+                        self.parkCompensatingStop(box)
+                        box.lock.withLock { box.continuation = nil }
+                        continuation.resume(throwing: CancellationError())
                     }
                 }
             }
         } onCancel: {
+            // Flag first so a pre-install cancel is seen by the body.
+            // Only the side that actually resumes a continuation may
+            // consume the gate; a handler that resumed nothing leaves it
+            // for the body above.
             let continuation: CheckedContinuation<Void, Error>? = box.lock.withLock {
+                box.cancelled = true
                 box.timer?.cancel()
                 box.waiter?.cancel()
                 box.timer = nil
-                box.waiter = nil
+                // The waiter handle stays until the waiter itself clears
+                // it: cleanups await it to settle before deciding.
                 let pending = box.continuation
                 box.continuation = nil
                 return pending
@@ -976,16 +1128,21 @@ public final class XraySession: @unchecked Sendable {
             // settle-first cleanup as the timeout, then out at once.
             // A post-cancel win still flows through the gate below and
             // stamps nothing, because the continuation is already gone.
-            gate.settleOnce {
-                Task.detached { [weak self] in
-                    _ = try? await launchTask.value
-                    self?.stopIfCurrent(generation: generation, process: process)
+            if let continuation {
+                gate.settleOnce {
+                    self.parkCompensatingStop(box)
+                    continuation.resume(throwing: CancellationError())
                 }
-                continuation?.resume(throwing: CancellationError())
+            } else {
+                self.parkCompensatingStop(box)
             }
         }
-        if generation == currentGeneration() && process == Self.currentProcessGeneration() {
-            if let dict { recordLogPaths(from: dict) }
+        let (generation, process, json) = box.lock.withLock {
+            (box.attemptGeneration, box.attemptProcess, box.launchedJSON)
+        }
+        if let generation, let process,
+           generation == currentGeneration() && process == Self.currentProcessGeneration() {
+            if let json, let dict = documentDict(from: json) { recordLogPaths(from: dict) }
             markLaunched()
             log("engine launched")
         } else {
@@ -1015,8 +1172,7 @@ public final class XraySession: @unchecked Sendable {
         options: XraySessionOptions? = nil
     ) async throws {
         let config = try build(source, options: options)
-        let json = config.json
-        try await Task.detached { try XrayConfig(json: json).validate() }.value
+        try await XrayConfig(json: config.json).validateAsync()
     }
 
     /// Provider sanity check over an assembled document: every inbound

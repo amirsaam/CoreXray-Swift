@@ -43,6 +43,11 @@ internal final class ConfigCalls {
         try EngineTransport.acknowledge(.checkConfig, payload: Xray.ConfigPayload(xrayJson: json))
     }
 
+    /// Async variant of `check`: same envelope, no parked pool thread.
+    internal static func checkAsync(json: String) async throws {
+        try await EngineTransport.acknowledgeAsync(.checkConfig, payload: Xray.ConfigPayload(xrayJson: json))
+    }
+
     internal static func decodeText(_ text: String, ageSecret: String?) throws -> String {
         // Pasted subscriptions carry stray newlines; the engine detects
         // Age armor is detected by its header. Trim first. A base64 blob loses

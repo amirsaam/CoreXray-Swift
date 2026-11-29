@@ -66,6 +66,18 @@ public struct XrayConfig: Sendable {
         try ConfigCalls.check(json: json)
     }
 
+    /// Async variant of `validate()`: same geo gate plus the same engine
+    /// check, but the lane wait suspends instead of parking a pool thread.
+    internal func validateAsync() async throws {
+        if let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(XrayJSONValue.self, from: data),
+           case .object(let dict) = decoded {
+            try XrayGeoAssets.check(referenced: XrayGeoAssets.referenced(in: dict), env: dict["env"]?.objectValue)
+            try XrayGeoAssets.check(externalFiles: XrayGeoAssets.referencedExternalFiles(in: dict), env: dict["env"]?.objectValue)
+        }
+        try await ConfigCalls.checkAsync(json: json)
+    }
+
     /// Checks the document's structure without touching the engine, so
     /// it works while the engine runs. Verifies the text parses to a
     /// JSON object with only known top-level sections, and that every

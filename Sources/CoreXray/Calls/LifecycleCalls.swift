@@ -24,6 +24,24 @@ internal final class LifecycleCalls {
         try EngineTransport.ask(.engineState, as: EngineState.self).running
     }
 
+    /// Async variants: same calls, no parked pool thread. Async start
+    /// paths use these; sync paths keep the variants above.
+    internal static func versionAsync() async throws -> String {
+        try await EngineTransport.askAsync(.engineVersion, as: EngineVersion.self).version
+    }
+
+    internal static func isRunningAsync() async throws -> Bool {
+        try await EngineTransport.askAsync(.engineState, as: EngineState.self).running
+    }
+
+    internal static func launchAsync(_ configuration: String) async throws {
+        try await EngineTransport.acknowledgeAsync(.launchEngine, payload: Xray.ConfigPayload(xrayJson: configuration))
+    }
+
+    internal static func stopAsync() async throws {
+        try await EngineTransport.acknowledgeAsync(.stopEngine)
+    }
+
     internal static func launch(_ configuration: String) throws {
         try EngineTransport.acknowledge(.launchEngine, payload: Xray.ConfigPayload(xrayJson: configuration))
     }
@@ -34,7 +52,7 @@ internal final class LifecycleCalls {
 
     internal static func rawRequest(_ request: String) throws -> String {
         // Size-checked inside the transport, against the final text.
-        let response = try EngineTransport.rawCall(request)
+        let response = try EngineTransport.rawCall(request, source: "rawRequest")
         try EngineTransport.resolvedStatus(
             envelope: EngineTransport.envelope(of: response, as: XrayJSONValue?.self)
         )

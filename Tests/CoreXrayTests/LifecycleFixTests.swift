@@ -274,4 +274,73 @@ final class LifecycleFixTests: XCTestCase {
         let contents = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
         XCTAssertTrue(contents.isEmpty, "nothing may be fetched for garbage input")
     }
+
+    // MARK: - Audit R3: a task cancelled before the handler installs returns
+
+    func testPreCancelledDeadlineStartThrowsCancellation() async throws {
+        for _ in 1...10 {
+            let session = Xray.shared.newSession()
+            let release = DispatchSemaphore(value: 0)
+            session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
+            let task = Task { try await session.start(.json(minimalJSON), deadline: 10) }
+            task.cancel()
+            do {
+                _ = try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask { try await task.value }
+                    group.addTask {
+                        try await Task.sleep(nanoseconds: 3_000_000_000)
+                        throw XrayError.timedOut("pre-cancelled start did not return")
+                    }
+                    try await group.next()
+                    group.cancelAll()
+                }
+                release.signal()
+                XCTFail("expected CancellationError")
+            } catch is CancellationError {
+                release.signal()
+            } catch {
+                release.signal()
+                XCTFail("expected CancellationError, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - Audit R5: health waits for a busy lane instead of crying wedged
+
+    func testHealthWaitsForBusyLane() async throws {
+        let holder = Task.detached { EngineTransport.testHoldLane(seconds: 3) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let start = Date()
+        let running = try Xray.shared.health()
+        XCTAssertFalse(running, "no engine runs in this test")
+        XCTAssertGreaterThanOrEqual(
+            Date().timeIntervalSince(start), 2.5,
+            "health must wait for the lane, not time out against the queue"
+        )
+        await holder.value
+    }
+
+    // MARK: - Audit R4/R5: a released session's orphan is reaped, session deallocs
+
+    func testReleasedSessionTimeoutReapsOrphanAndDeallocates() async throws {
+        let release = DispatchSemaphore(value: 0)
+        weak var weakSession: XraySession?
+        do {
+            let session = Xray.shared.newSession()
+            weakSession = session
+            session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
+            defer { session.launchOverride = nil }
+            do {
+                try await session.start(.json(minimalJSON), deadline: 0.05)
+                XCTFail("expected .timedOut")
+            } catch let error as XrayError {
+                guard case .timedOut = error else {
+                    return XCTFail("wrong error: \(error)")
+                }
+            }
+        }
+        release.signal()
+        try await wait(for: { weakSession == nil }, "session leaked past its orphan")
+        try await wait(for: { (try? Xray.shared.isRunning()) == false }, "orphan kept running")
+    }
 }

@@ -52,10 +52,34 @@ extension Xray {
     /// thread is abandoned (it exits if the bridge ever answers); a wedged
     /// bridge plus a polling watchdog therefore accumulates one sleeper
     /// per poll, which is why wedged means restart the process.
+    ///
+    /// When the lane is legitimately busy (a launch or ping batch in
+    /// flight), the probe waits for that call to finish instead of timing
+    /// out against the queue and crying wedged: up to 15s of busy-wait on
+    /// top of the probe timeouts below, so a health check during a launch
+    /// answers late but truthfully. Sustained back-to-back saturation past
+    /// that still reports wedged; poll when no launch or ping is in flight
+    /// for instant answers.
     public func health() throws -> Bool {
+        waitForLaneIdle()
         guard try awaitDetached(seconds: 5, LifecycleCalls.isRunning) else { return false }
         _ = try awaitDetached(seconds: 5, LifecycleCalls.version)
         return true
+    }
+
+    /// Waits for a busy lane to free (polling the occupancy record every
+    /// 100ms, up to 15s) instead of queueing a probe behind live work and
+    /// timing out on the queue. A new call taking the lane resets nothing:
+    /// the total wait from entry stays capped, so saturation still ends in
+    /// the wedged report from the probes, just later. Reads atomics only,
+    /// never the lane, so this adds no load to the work it waits for.
+    private func waitForLaneIdle() {
+        let cap: TimeInterval = 15
+        let start = Date()
+        while EngineTransport.currentOccupancy() != nil,
+              Date().timeIntervalSince(start) < cap {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
     }
 
     /// Runs a blocking bridge call on a spare thread with a timeout, so a

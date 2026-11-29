@@ -31,6 +31,58 @@ internal final class EngineTransport {
     /// call returns.
     private static let lane = DispatchQueue(label: "CoreXray.engine", qos: .userInitiated)
 
+    /// What is executing on the lane right now, if anything. Set inside
+    /// `withLane` (only while actually executing, never while queued), so
+    /// `health()` can tell a legitimately busy bridge from a wedged one:
+    /// a fresh record means work in progress, a stale one means stuck.
+    private static let occupancyLock = NSLock()
+    private static var occupancyMethod: String?
+    private static var occupancySince: Date?
+    private static var occupancyToken: UInt64 = 0
+
+    /// A snapshot of lane occupancy for `health()` and tests.
+    internal struct LaneOccupancy: Sendable {
+        var method: String
+        var since: Date
+        var token: UInt64
+    }
+
+    /// The current lane record, if a call is executing. Nil when idle or
+    /// when calls are only queued (queueing sets nothing by design).
+    internal static func currentOccupancy() -> LaneOccupancy? {
+        occupancyLock.withLock {
+            guard let method = occupancyMethod, let since = occupancySince else { return nil }
+            return LaneOccupancy(method: method, since: since, token: occupancyToken)
+        }
+    }
+
+    /// Runs `work` on the serial lane with an occupancy record held for
+    /// exactly the execution window. Queued waiters set nothing until
+    /// they enter, so a fresh record always means live work.
+    private static func withLane<T>(method: String, _ work: () throws -> T) throws -> T {
+        let token: UInt64 = occupancyLock.withLock {
+            occupancyToken = occupancyToken &+ 1
+            occupancyMethod = method
+            occupancySince = Date()
+            return occupancyToken
+        }
+        defer {
+            occupancyLock.withLock {
+                if occupancyToken == token {
+                    occupancyMethod = nil
+                    occupancySince = nil
+                }
+            }
+        }
+        return try lane.sync(execute: work)
+    }
+
+    /// Test seam: holds the lane (with an occupancy record) for `seconds`
+    /// without touching the engine, so tests can simulate a busy bridge.
+    internal static func testHoldLane(method: String = "test", seconds: TimeInterval) {
+        try? withLane(method: method) { Thread.sleep(forTimeInterval: seconds) }
+    }
+
     internal static func guardRequestSize(_ request: String) throws {
         let bytes = request.utf8.count
         if bytes > maxRequestBytes {
@@ -47,22 +99,22 @@ internal final class EngineTransport {
     /// so a dead bridge can never look like an engine verdict.
     /// `CGoInvoke` takes a NUL-terminated copy of the UTF-8 bytes and the
     /// answer comes back the same way (`String(cString:)`): a response
-    /// that is not valid UTF-8 traps at the boundary rather than
-    /// producing a mojibake string, and a bridge that returns an
+    /// that is not valid UTF-8 is repaired with replacement characters
+    /// rather than trapping, and a bridge that returns an
     /// unterminated pointer would over-read. Both are engine-side
     /// invariants this layer trusts, since every bundled binary has held
     /// them. If `CGoInvoke` itself wedges, the lane wedges with it: every
     /// later call queues behind it forever. `health()` detects this state
     /// (bounded round-trip); recovery is a process restart, because only
     /// the engine owns its stuck goroutine.
-    internal static func rawCall(_ request: String) throws -> String {
+    internal static func rawCall(_ request: String, source: String = "bridge") throws -> String {
         try guardRequestSize(request)
         // One pass: the byte buffer is built once and handed over
         // NUL-terminated, instead of counting the UTF-8 length and
         // then copying it into a second buffer.
         var bytes = Array(request.utf8)
         bytes.append(0)
-        return try lane.sync {
+        return try withLane(method: source) {
             guard let response = CGoInvoke(&bytes) else {
                 throw XrayError.bridgeFailed("the engine bridge returned no response: the engine may not be loaded")
             }
@@ -71,11 +123,55 @@ internal final class EngineTransport {
         }
     }
 
+    /// Async variant of `rawCall`: the lane work runs on the lane's own
+    /// thread and the caller's task suspends instead of parking a
+    /// cooperative-pool thread in a blocking wait. Async start paths use
+    /// this; sync paths keep `rawCall`.
+    internal static func rawCallAsync(_ request: String, source: String = "bridge") async throws -> String {
+        try guardRequestSize(request)
+        return try await withCheckedThrowingContinuation { continuation in
+            lane.async {
+                var bytes = Array(request.utf8)
+                bytes.append(0)
+                let token: UInt64 = occupancyLock.withLock {
+                    occupancyToken = occupancyToken &+ 1
+                    occupancyMethod = source
+                    occupancySince = Date()
+                    return occupancyToken
+                }
+                defer {
+                    occupancyLock.withLock {
+                        if occupancyToken == token {
+                            occupancyMethod = nil
+                            occupancySince = nil
+                        }
+                    }
+                }
+                do {
+                    guard let response = CGoInvoke(&bytes) else {
+                        throw XrayError.bridgeFailed("the engine bridge returned no response: the engine may not be loaded")
+                    }
+                    defer { CGoFree(response) }
+                    continuation.resume(returning: String(cString: response))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     /// Sends an operation with no payload.
     internal static func send(_ method: Xray.Method) throws -> String {
         try rawCall("""
         {"apiVersion":\(protocolVersion),"method":"\(method.rawValue)"}
-        """)
+        """, source: method.rawValue)
+    }
+
+    /// Async variant of `send`: same envelope, no parked pool thread.
+    internal static func sendAsync(_ method: Xray.Method) async throws -> String {
+        try await rawCallAsync("""
+        {"apiVersion":\(protocolVersion),"method":"\(method.rawValue)"}
+        """, source: method.rawValue)
     }
 
     /// Sends an operation with a payload, encoding it as JSON.
@@ -93,7 +189,24 @@ internal final class EngineTransport {
         }
         return try rawCall("""
         {"apiVersion":\(protocolVersion),"method":"\(method.rawValue)","payload":\(text)}
-        """)
+        """, source: method.rawValue)
+    }
+
+    /// Async variant of `send` with a payload: same envelope, no parked
+    /// pool thread. Payload encoding stays on the caller (fast, no lane).
+    internal static func sendAsync<Payload: Encodable>(_ method: Xray.Method, payload: Payload) async throws -> String {
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(payload)
+        } catch {
+            throw XrayError.invalidInput("request payload could not be encoded: \(error.localizedDescription)")
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw XrayError.invalidInput("request payload could not be encoded as UTF-8 JSON")
+        }
+        return try await rawCallAsync("""
+        {"apiVersion":\(protocolVersion),"method":"\(method.rawValue)","payload":\(text)}
+        """, source: method.rawValue)
     }
 
     /// Parses a raw engine response into its envelope. The decode cause
@@ -192,6 +305,31 @@ internal final class EngineTransport {
     /// Runs a status-only operation with a payload, checking the envelope.
     internal static func acknowledge<Sent: Encodable>(_ method: Xray.Method, payload: Sent) throws {
         try resolvedStatus(envelope: envelope(of: try send(method, payload: payload), as: XrayJSONValue?.self))
+    }
+
+    /// Async variants of `ask`/`acknowledge`: same envelopes, no parked
+    /// pool thread. Sync callers keep the variants above.
+    internal static func askAsync<Payload: Decodable>(
+        _ method: Xray.Method,
+        as type: Payload.Type
+    ) async throws -> Payload {
+        try resolved(envelope(of: try await sendAsync(method), as: Payload.self))
+    }
+
+    internal static func askAsync<Payload: Decodable, Sent: Encodable>(
+        _ method: Xray.Method,
+        payload: Sent,
+        as type: Payload.Type
+    ) async throws -> Payload {
+        try resolved(envelope(of: try await sendAsync(method, payload: payload), as: Payload.self))
+    }
+
+    internal static func acknowledgeAsync(_ method: Xray.Method) async throws {
+        try resolvedStatus(envelope: envelope(of: try await sendAsync(method), as: XrayJSONValue?.self))
+    }
+
+    internal static func acknowledgeAsync<Sent: Encodable>(_ method: Xray.Method, payload: Sent) async throws {
+        try resolvedStatus(envelope: envelope(of: try await sendAsync(method, payload: payload), as: XrayJSONValue?.self))
     }
 
     /// Unwraps a status envelope: engine-reported failure raises
