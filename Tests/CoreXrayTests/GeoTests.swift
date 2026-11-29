@@ -30,13 +30,12 @@ final class GeoTests: XCTestCase {
             HTTPStub.stubIP: HTTPStub.Reply(status: ipStatus, body: framing),
             HTTPStub.stubSite: HTTPStub.Reply(status: siteStatus, body: framing),
         ]
-        var downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
+        let downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
         downloader.urlSession = HTTPStub.session()
         return downloader
     }
 
-    func testDefaultURLsAreValidHTTPS() {
-        for url in [XrayGeoDownloader.defaultGeoIPURL, XrayGeoDownloader.defaultGeoSiteURL] {
+    func testDefaultURLsAreValidHTTPS() {        for url in [XrayGeoDownloader.defaultGeoIPURL, XrayGeoDownloader.defaultGeoSiteURL] {
             XCTAssertEqual(url.scheme, "https")
             XCTAssertFalse(url.host?.isEmpty ?? true)
             XCTAssertTrue(url.lastPathComponent.hasSuffix(".dat"))
@@ -57,11 +56,11 @@ final class GeoTests: XCTestCase {
         let alternate = URL(string: "http://127.0.0.1/alt-site.dat")!
         let expected = Data([0x0A, 0x02, 0x09, 0x09])
         HTTPStub.replies = [
-            HTTPStub.stubIP: HTTPStub.Reply(status: 200, body: Data([0x0A])),
-            HTTPStub.stubSite: HTTPStub.Reply(status: 200, body: Data([0x0A])),
+            HTTPStub.stubIP: HTTPStub.Reply(status: 200, body: Data([0x0A, 0x02, 0x00, 0x00])),
+            HTTPStub.stubSite: HTTPStub.Reply(status: 200, body: Data([0x0A, 0x02, 0x00, 0x00])),
             alternate: HTTPStub.Reply(status: 200, body: expected),
         ]
-        var downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
+        let downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
         downloader.urlSession = HTTPStub.session()
         try await downloader.download(into: tempDir, geoSiteURL: alternate)
         XCTAssertEqual(try Data(contentsOf: tempDir.appendingPathComponent("geosite.dat")), expected)
@@ -223,5 +222,135 @@ final class GeoTests: XCTestCase {
         XCTAssertEqual(ip.lastPathComponent, "geoip.json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: site.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ip.path))
+    }
+
+    // MARK: - Executable-directory fallback
+
+    /// Saves both asset environment spellings so a test can clear them.
+    private func savedAssetEnv() -> (String?, String?) {
+        let dotted = getenv("xray.location.asset").map { String(cString: $0) }
+        let underscore = getenv("XRAY_LOCATION_ASSET").map { String(cString: $0) }
+        return (dotted, underscore)
+    }
+
+    private func restoreAssetEnv(_ saved: (String?, String?)) {
+        if let dotted = saved.0 {
+            setenv("xray.location.asset", dotted, 1)
+        } else {
+            unsetenv("xray.location.asset")
+        }
+        if let underscore = saved.1 {
+            setenv("XRAY_LOCATION_ASSET", underscore, 1)
+        } else {
+            unsetenv("XRAY_LOCATION_ASSET")
+        }
+    }
+
+    func testCandidateDirectoriesFallsBackToExecutableDirectory() {
+        let saved = savedAssetEnv()
+        unsetenv("xray.location.asset")
+        unsetenv("XRAY_LOCATION_ASSET")
+        defer { restoreAssetEnv(saved) }
+        guard let executable = Bundle.main.executableURL?.deletingLastPathComponent().path,
+              !executable.isEmpty else {
+            return XCTFail("test bundle has no executable directory")
+        }
+        let directories = XrayGeoAssets.candidateDirectories(env: nil)
+        XCTAssertTrue(directories.contains(executable), "expected \(directories) to contain \(executable)")
+        XCTAssertEqual(directories.last, executable, "executable directory is the last resort")
+    }
+
+    func testCandidateDirectoriesOmitsExecutableDirectoryWhenEnvSet() {
+        let saved = savedAssetEnv()
+        unsetenv("xray.location.asset")
+        unsetenv("XRAY_LOCATION_ASSET")
+        defer { restoreAssetEnv(saved) }
+        setenv("xray.location.asset", tempDir.path, 1)
+        let directories = XrayGeoAssets.candidateDirectories(env: nil)
+        XCTAssertEqual(directories.first, tempDir.path)
+        if let executable = Bundle.main.executableURL?.deletingLastPathComponent().path,
+           !executable.isEmpty {
+            XCTAssertFalse(directories.contains(executable), "executable directory must be absent when a location is set")
+        }
+    }
+
+    // MARK: - Varint hardening
+
+    func testVerifyRejectsCraftedVarints() throws {
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        func verify(_ bytes: [UInt8]) throws -> Bool {
+            let url = tempDir.appendingPathComponent(UUID().uuidString + ".dat")
+            try Data(bytes).write(to: url)
+            return XrayGeoAssets.verify(at: url.path)
+        }
+        // Maximum varint: tag plus nine length bytes topping out at Int.max.
+        // The 1 + lengthBytes + length total overflows and must fail closed.
+        XCTAssertFalse(try verify([0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]))
+        // Ten continuation bytes with no terminator: over-long varint.
+        XCTAssertFalse(try verify([0x0A] + Array(repeating: 0xFF, count: 10)))
+        // Zero length carries no first field.
+        XCTAssertFalse(try verify([0x0A, 0x00]))
+        // Truncated header: tag alone.
+        XCTAssertFalse(try verify([0x0A]))
+        // A well-formed header still passes.
+        XCTAssertTrue(try verify([0x0A, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05]))
+    }
+
+    // MARK: - Verified, atomic replacement
+
+    func testBadBodyKeepsGoodFile() async throws {
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let good = Data([0x0A, 0x02, 0x00, 0x00]) + Data(repeating: 0, count: 64)
+        let ip = tempDir.appendingPathComponent("geoip.dat")
+        let site = tempDir.appendingPathComponent("geosite.dat")
+        try good.write(to: ip)
+        try good.write(to: site)
+        let bad = Data("<html><body>nope</body></html>".utf8)
+        HTTPStub.replies = [
+            HTTPStub.stubIP: HTTPStub.Reply(status: 200, body: bad),
+            HTTPStub.stubSite: HTTPStub.Reply(status: 200, body: bad),
+        ]
+        let downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
+        downloader.urlSession = HTTPStub.session()
+        do {
+            try await downloader.download(into: tempDir)
+            XCTFail("expected the bad body to fail verification")
+        } catch {
+            // The gate rejects the body; the good files must survive.
+        }
+        XCTAssertEqual(try Data(contentsOf: ip), good)
+        XCTAssertEqual(try Data(contentsOf: site), good)
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path))?.filter {
+            $0.contains(".part-")
+        } ?? []
+        XCTAssertTrue(leftovers.isEmpty, "staging orphans left behind: \(leftovers)")
+    }
+
+    func testConcurrentFetchesBothSucceed() async throws {
+        let downloader = stubbedDownloader()
+        async let first = downloader.download(into: tempDir)
+        async let second = downloader.download(into: tempDir)
+        try await first
+        try await second
+        XCTAssertTrue(XrayGeoAssets.verify(at: tempDir.appendingPathComponent("geoip.dat").path))
+        XCTAssertTrue(XrayGeoAssets.verify(at: tempDir.appendingPathComponent("geosite.dat").path))
+    }
+
+    // MARK: - File URLs
+
+    func testFileURLRoundTrip() async throws {
+        let sources = tempDir.appendingPathComponent("sources")
+        let dest = tempDir.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        let good = Data([0x0A, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05])
+        try good.write(to: sources.appendingPathComponent("geoip.dat"))
+        try good.write(to: sources.appendingPathComponent("geosite.dat"))
+        let downloader = XrayGeoDownloader(
+            geoIPURL: sources.appendingPathComponent("geoip.dat"),
+            geoSiteURL: sources.appendingPathComponent("geosite.dat")
+        )
+        try await downloader.download(into: dest)
+        XCTAssertTrue(XrayGeoAssets.verify(at: dest.appendingPathComponent("geoip.dat").path))
+        XCTAssertTrue(XrayGeoAssets.verify(at: dest.appendingPathComponent("geosite.dat").path))
     }
 }

@@ -179,18 +179,18 @@ public final class XrayGeoDownloader: @unchecked Sendable {
         progress: @Sendable @escaping (Double) -> Void
     ) async throws {
         // Atomic by construction: the previous good file stays in place
-        // until the new bytes fully land in a staging sibling. A kill
-        // mid-download leaves the old database (or nothing at all),
-        // never a truncated one the gate would then refuse.
+        // until the new bytes fully land in a staging sibling and pass
+        // the shape gate. A kill mid-download leaves the old database (or
+        // nothing at all), never a truncated one the gate would refuse.
         //
         // The staging name is unique per call: two concurrent fetches of
         // the same destination (two sessions bootstrapping one directory)
-        // stage side by side and serialize only at the replace step, so
-        // neither fails on the other's staging file. Last writer wins;
-        // both wrote bytes that passed the same gate, so either outcome
-        // is a good database. Stale staging siblings from a kill are
-        // swept below, best effort.
-        Self.sweepStagingSiblings(of: destination)
+        // download side by side and serialize only across the
+        // sweep-then-stage-then-replace tail, so neither fails on the
+        // other's staging file. Last writer wins; both wrote bytes that
+        // passed the same gate, so either outcome is a good database.
+        // Stale staging siblings from a kill are swept under the same
+        // lock, best effort.
         let staging = destination.appendingPathExtension("part-\(UUID().uuidString.prefix(8))")
         let current = DownloadTaskBox()
         do {
@@ -199,30 +199,61 @@ public final class XrayGeoDownloader: @unchecked Sendable {
                     var observation: NSKeyValueObservation?
                     let task = urlSession.downloadTask(with: URLRequest(url: url)) { tempURL, response, error in
                         observation?.invalidate()
+                        // Host plus path only in every message below: sources
+                        // are often signed links carrying account tokens.
+                        let shown = (url.host ?? "") + url.path
                         if let error {
                             continuation.resume(throwing: Self.downloadError(error, url: url))
                             return
                         }
-                        guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
-                            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                            continuation.resume(throwing: XrayError.bridgeFailed(
-                                "download of \(url.absoluteString) failed with HTTP \(code)"))
-                            return
+                        // Non-HTTP responses (a `file:` URL resolves to a
+                        // plain URLResponse) are accepted as-is; only HTTP
+                        // responses are status-checked.
+                        if let http = response as? HTTPURLResponse {
+                            guard http.statusCode == 200 else {
+                                continuation.resume(throwing: XrayError.bridgeFailed(
+                                    "download of \(shown) failed with HTTP \(http.statusCode)"))
+                                return
+                            }
                         }
                         guard let tempURL else {
                             continuation.resume(throwing: XrayError.bridgeFailed(
-                                "download of \(url.absoluteString) finished without a file"))
+                                "download of \(shown) finished without a file"))
                             return
                         }
                         do {
-                            try FileManager.default.moveItem(at: tempURL, to: staging)
-                            // The old file is removed only after the new one is
-                            // staged, and under the lock, so a concurrent
-                            // fetch of the same file never interleaves a
-                            // remove between another's stage and move.
+                            // The whole tail — sweep, stage, gate, replace —
+                            // runs under one lock, so a concurrent fetch of
+                            // the same file never sweeps or removes another
+                            // call's staging sibling. The sweep runs before
+                            // this call's staging sibling exists, so it only
+                            // removes stale orphans from killed downloads.
                             try Self.replaceLock.withLock {
-                                try? FileManager.default.removeItem(at: destination)
-                                try FileManager.default.moveItem(at: staging, to: destination)
+                                Self.sweepStagingSiblings(of: destination)
+                                try FileManager.default.moveItem(at: tempURL, to: staging)
+                                // Gate: a bad body (an HTML error page served
+                                // as 200) never displaces a good file. The
+                                // staging sibling is removed before throwing,
+                                // so a failure leaves no orphan behind.
+                                guard XrayGeoAssets.verify(at: staging.path) else {
+                                    try? FileManager.default.removeItem(at: staging)
+                                    throw XrayError.bridgeFailed(
+                                        "download of \(shown) failed verification")
+                                }
+                                do {
+                                    // Atomic when the destination already
+                                    // exists: readers see the old database or
+                                    // the new one, never nothing.
+                                    _ = try FileManager.default.replaceItemAt(
+                                        destination, withItemAt: staging,
+                                        backupItemName: nil, options: [])
+                                } catch {
+                                    // A first install has nothing to replace;
+                                    // fall back to a plain move only then.
+                                    guard !FileManager.default.fileExists(atPath: destination.path) else { throw error }
+                                    try? FileManager.default.removeItem(at: destination)
+                                    try FileManager.default.moveItem(at: staging, to: destination)
+                                }
                             }
                             continuation.resume()
                         } catch {
@@ -265,23 +296,26 @@ public final class XrayGeoDownloader: @unchecked Sendable {
     /// error type: timeouts surface as `.timedOut`, everything else as
     /// `.bridgeFailed` naming the URL. `XrayError` and cooperative
     /// cancellation pass through untouched. A caller cancel is never a
-    /// download failure.
+    /// download failure. URLs are host-plus-path only: sources are often
+    /// signed links carrying account tokens, and error text lands in logs
+    /// and crash reports.
     private static func downloadError(_ error: Error, url: URL) -> Error {
+        let shown = (url.host ?? "") + url.path
         if error is CancellationError { return error }
         if let urlError = error as? URLError {
             switch urlError.code {
             case .cancelled:
                 return CancellationError()
             case .timedOut:
-                return XrayError.timedOut("download of \(url.absoluteString) timed out")
+                return XrayError.timedOut("download of \(shown.isEmpty ? "geo database" : shown) timed out")
             default:
                 return XrayError.bridgeFailed(
-                    "download of \(url.absoluteString) failed: \(urlError.localizedDescription)")
+                    "download of \(shown.isEmpty ? "geo database" : shown) failed: \(urlError.localizedDescription)")
             }
         }
         if error is XrayError { return error }
         return XrayError.bridgeFailed(
-            "download of \(url.absoluteString) failed: \(error.localizedDescription)")
+            "download of \(shown.isEmpty ? "geo database" : shown) failed: \(error.localizedDescription)")
     }
 }
 
@@ -323,15 +357,24 @@ public enum XrayGeoAssets: Sendable {
                 directories.append(value)
             }
         }
+        // Whether any environment source (document env or process env,
+        // either spelling) named a directory, recorded before the fixed
+        // fallbacks below are appended.
+        let hasEnvSource = !directories.isEmpty
         for fixed in ["/usr/local/share/xray", "/usr/share/xray", "/opt/share/xray"] where !directories.contains(fixed) {
             directories.append(fixed)
         }
         // Last resort, and only when nothing else named a directory:
         // with a location set the engine never searches the
-        // executable's directory.
-        if directories.isEmpty,
+        // executable's directory. The check runs against the
+        // environment sources above, before the fixed fallbacks: the
+        // fallbacks are always appended, so testing the list here
+        // would never be empty and the executable directory would
+        // never be searched.
+        if !hasEnvSource,
            let executable = Bundle.main.executableURL?.deletingLastPathComponent().path,
-           !executable.isEmpty {
+           !executable.isEmpty,
+           !directories.contains(executable) {
             directories.append(executable)
         }
         return directories
@@ -499,14 +542,26 @@ public enum XrayGeoAssets: Sendable {
         let header = file.readData(ofLength: 12)
         guard header.count >= 2, header[header.startIndex] == 0x0A else { return false }
         // Parse the varint length after the tag: up to 10 bytes, stop at
-        // the first byte without the continuation bit.
+        // the first byte without the continuation bit. Every shift and
+        // addition is overflow-checked: a crafted length (a maximum
+        // varint, over-long continuation run) fails closed instead of
+        // trapping.
         var length = 0
         var shift = 0
         var index = header.startIndex + 1
         var lengthBytes = 0
         while index < header.endIndex, lengthBytes < 10 {
             let byte = header[index]
-            length |= Int(byte & 0x7F) << shift
+            let chunk = Int(byte & 0x7F)
+            if chunk != 0 {
+                // The chunk needs `need` significant bits; shifting it by
+                // `shift` is safe only when both fit in an Int. `shift`
+                // tops out at 63 and `need` at 7, so `shift + need`
+                // cannot itself overflow.
+                let need = Int.bitWidth - chunk.leadingZeroBitCount
+                guard shift + need <= Int.bitWidth else { return false }
+                length |= chunk << shift
+            }
             shift += 7
             lengthBytes += 1
             index += 1
@@ -516,7 +571,14 @@ public enum XrayGeoAssets: Sendable {
                 if rest >= length { return true }
                 // Header too short to hold the first field: fall back to
                 // the file size. A real database dwarfs its first field.
-                guard let size = try? file.seekToEnd(), size >= UInt64(1 + lengthBytes + length) else { return false }
+                // `length` is positive here, so the total is assembled
+                // with overflow reporting instead of trapping on a
+                // hostile maximum varint.
+                let (head, headOverflow) = 1.addingReportingOverflow(lengthBytes)
+                let (total, totalOverflow) = head.addingReportingOverflow(length)
+                guard !headOverflow, !totalOverflow,
+                      let size = try? file.seekToEnd(),
+                      size >= UInt64(total) else { return false }
                 return true
             }
         }
