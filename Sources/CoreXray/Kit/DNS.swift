@@ -116,12 +116,15 @@ extension Xray {
         XrayDNS(hosts: hosts, queryStrategy: queryStrategy, servers: servers)
     }
 
-    /// One fake-DNS pool. Traps on a non-positive `poolSize`: that is a
-    /// programmer error (an empty pool can never resolve), not a
-    /// runtime condition. The CIDR shape of `ipPool` is unchecked until
-    /// launch. A malformed pool fails in the engine, not here.
-    public func fakeDNS(ipPool: String, poolSize: Int) -> XrayFakeDNS {
-        precondition(poolSize > 0, "fakeDNS poolSize must be positive: it sizes the pool in addresses")
+    /// One fake-DNS pool. Throws on a non-positive `poolSize`: that is a
+    /// configuration error (an empty pool can never resolve), and every
+    /// other factory reports misuse by throwing, not by trapping. The
+    /// CIDR shape of `ipPool` is unchecked until launch. A malformed
+    /// pool fails in the engine, not here.
+    public func fakeDNS(ipPool: String, poolSize: Int) throws -> XrayFakeDNS {
+        guard poolSize > 0 else {
+            throw XrayError.invalidInput("fakeDNS poolSize must be positive, got \(poolSize): the pool sizes addresses, so zero holds nothing to resolve")
+        }
         return XrayFakeDNS(ipPool: ipPool, poolSize: poolSize)
     }
 }

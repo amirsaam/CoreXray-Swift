@@ -133,19 +133,20 @@ public struct XrayTunEntry: Sendable {
     /// `xray.tun.fd`. A key already there wins and is never
     /// overwritten: the document is the caller's explicit statement,
     /// and an entry stomping a persisted descriptor would be the
-    /// opposite of the merge rule every other stage follows. Pure
-    /// document work: without a descriptor nothing is written and
-    /// nothing is cleared. Clearing a stale descriptor left in the
-    /// process by an earlier TUN session happens at launch, not here. The engine
-    /// applies document `env` into its process at start and never
-    /// unsets, so a stale descriptor would hijack the next fd-less
-    /// launch into reading a dead fd instead of creating its own
-    /// interface. See `XraySession`'s launch paths.
+    /// opposite of the merge rule every other stage follows. When the
+    /// entry carries no descriptor an empty value is still written: the
+    /// engine applies document `env` through its own runtime (which
+    /// refreshes the cached copy), so the empty value overwrites a
+    /// descriptor an earlier TUN session left behind. The Go runtime
+    /// never sees process-side changes made after startup, so the
+    /// launch-time `unsetenv` below cannot clear that copy on its own.
+    /// Empty counts as missing everywhere else (preflight, the stale
+    /// check), so a descriptor-less document behaves exactly as before,
+    /// minus the stale fd.
     func applyEnvironment(to config: inout XrayJSONObject) {
-        guard let fileDescriptor else { return }
         var env = config["env"]?.objectValue ?? [:]
         if env["xray.tun.fd"] == nil {
-            env["xray.tun.fd"] = .string("\(fileDescriptor)")
+            env["xray.tun.fd"] = .string(fileDescriptor.map { "\($0)" } ?? "")
         }
         config["env"] = .object(env)
     }

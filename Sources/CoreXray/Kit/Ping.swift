@@ -47,8 +47,9 @@ public struct XrayPingResult: Decodable, Sendable {
     public let failureReason: String?
 
     /// Synthesized locally when the engine's answer for one target of
-    /// a batch does not parse. The slot still answers its target.
-    internal init(succeeded: Bool, latencyMilliseconds: Int, failureReason: String?) {
+    /// a batch does not parse. The slot still answers its target. Public
+    /// so fakes can answer ping calls without a running engine.
+    public init(succeeded: Bool, latencyMilliseconds: Int, failureReason: String?) {
         self.succeeded = succeeded
         self.latencyMilliseconds = latencyMilliseconds
         self.failureReason = failureReason

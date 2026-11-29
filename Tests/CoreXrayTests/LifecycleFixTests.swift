@@ -174,7 +174,10 @@ final class LifecycleFixTests: XCTestCase {
         XCTAssertEqual(String(cString: getenv("xray.tun.fd")), "999")
         XCTAssertEqual(String(cString: getenv("XRAY_TUN_FD")), "888")
         let object = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        XCTAssertNil(object["env"], "fd-less entry must not write env at build")
+        // Build stays process-pure (the assertions above), but the document
+        // carries an explicitly empty fd so the launch overwrites the stale
+        // descriptor in the engine's cached copy too.
+        XCTAssertEqual(object["env"], .object(["xray.tun.fd": .string("")]))
     }
 
     func testLaunchClearsStaleDescriptor() async throws {

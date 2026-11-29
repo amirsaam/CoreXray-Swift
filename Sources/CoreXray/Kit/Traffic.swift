@@ -45,7 +45,9 @@ public struct XrayTrafficCounter: Sendable {
     public var up: Int64
     public var down: Int64
 
-    internal init(up: Int64 = 0, down: Int64 = 0) {
+    /// Read model: snapshots come from the engine, but fakes and previews
+    /// build them by hand.
+    public init(up: Int64 = 0, down: Int64 = 0) {
         self.up = up
         self.down = down
     }
@@ -148,7 +150,9 @@ public struct XrayOutboundProbe: Sendable {
     /// When the outbound was last tried, alive or not.
     public var lastTry: Date?
 
-    init(alive: Bool, delayMilliseconds: Int64?, failureReason: String?, lastSeen: Date?, lastTry: Date?) {
+    /// Read model: probes come from the engine, but fakes and previews
+    /// build them by hand.
+    public init(alive: Bool, delayMilliseconds: Int64?, failureReason: String?, lastSeen: Date?, lastTry: Date?) {
         self.alive = alive
         self.delayMilliseconds = delayMilliseconds
         self.failureReason = failureReason
@@ -167,7 +171,9 @@ public struct XrayTrafficSnapshot: Sendable {
     /// set one up. Empty otherwise.
     public var observatory: [String: XrayOutboundProbe]
 
-    internal init(
+    /// Read model: snapshots come from the engine, but fakes and previews
+    /// build them by hand. Pair with `decodeSnapshot` for canned JSON.
+    public init(
         taken: Date = Date(),
         inbound: [String: XrayTrafficCounter] = [:],
         outbound: [String: XrayTrafficCounter] = [:],
@@ -246,6 +252,22 @@ public struct XrayTrafficDelta: Sendable {
     public var outbound: [String: XrayTrafficCounter]
     public var totalUp: Int64
     public var totalDown: Int64
+
+    /// Read model: deltas come from diffing snapshots, but fakes and
+    /// previews build them by hand.
+    public init(
+        seconds: Double = 0,
+        inbound: [String: XrayTrafficCounter] = [:],
+        outbound: [String: XrayTrafficCounter] = [:],
+        totalUp: Int64 = 0,
+        totalDown: Int64 = 0
+    ) {
+        self.seconds = seconds
+        self.inbound = inbound
+        self.outbound = outbound
+        self.totalUp = totalUp
+        self.totalDown = totalDown
+    }
 
     /// Outbound-side bytes up over the interval; see `XrayTrafficSnapshot.uplink`.
     public var uplink: Int64 {
@@ -358,8 +380,9 @@ public struct XrayTrafficMonitor: Sendable {
     /// parameter (defaulting to now) so callers control it. Two
     /// snapshots stamped in the same instant still diff to a zero
     /// interval and silent zero rates, so sub-second polling needs the
-    /// real stamps `snapshot()` takes.
-    static func decodeSnapshot(from data: Data, taken: Date = Date()) throws -> XrayTrafficSnapshot {
+    /// real stamps `snapshot()` takes. Public so fakes can build canned
+    /// snapshots from canned JSON.
+    public static func decodeSnapshot(from data: Data, taken: Date = Date()) throws -> XrayTrafficSnapshot {
         do {
             let payload = try JSONDecoder().decode(VarsPayload.self, from: data)
             return XrayTrafficSnapshot(

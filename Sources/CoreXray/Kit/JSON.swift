@@ -205,6 +205,8 @@ extension XrayJSONValue: ExpressibleByArrayLiteral {
 
 extension XrayJSONValue: ExpressibleByDictionaryLiteral {
     public init(dictionaryLiteral elements: (String, XrayJSONValue)...) {
-        self = .object(Dictionary(uniqueKeysWithValues: elements))
+        // Last key wins, never a trap: a repeated key in a literal is a
+        // typo, and the rest of this type is nil-safe by design.
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
     }
 }

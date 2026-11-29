@@ -24,8 +24,9 @@ public struct XrayConfig: Sendable {
 
     /// Builds a configuration from raw Xray JSON text. No validation
     /// happens here; call `validate()` to have the engine confirm it
-    /// parses and builds.
-    internal init(json: String) {
+    /// parses and builds. Public so test fakes can vend canned documents
+    /// through the protocol without a throwaway session.
+    public init(json: String) {
         self.json = json
     }
 

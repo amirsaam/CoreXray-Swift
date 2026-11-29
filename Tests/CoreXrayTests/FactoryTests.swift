@@ -16,7 +16,7 @@ final class FactoryTests: XCTestCase {
 
         let dns = shared.dns(hosts: ["example.com": "1.2.3.4"], queryStrategy: .useIPv4)
         XCTAssertEqual(dns.hosts["example.com"], "1.2.3.4")
-        let pool = shared.fakeDNS(ipPool: "198.18.0.0/16", poolSize: 512)
+        let pool = try shared.fakeDNS(ipPool: "198.18.0.0/16", poolSize: 512)
         XCTAssertEqual(pool.poolSize, 512)
 
         XCTAssertEqual(shared.log(level: .warning).level, .warning)

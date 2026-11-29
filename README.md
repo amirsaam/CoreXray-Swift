@@ -115,8 +115,9 @@ import CoreXray
 ```
 
 The import exposes everything: the `Xray` namespace, `XraySession`,
-`XrayConfig`, the support types, and the underlying C functions `CGoInvoke` /
-`CGoFree` for when a change has not reached this wrapper yet.
+`XrayConfig`, and the support types. When a change has not reached this
+wrapper yet, `Xray.shared.sendRawRequest(_:)` sends a raw JSON document to
+the engine through the same serial lane as every other call.
 
 ## The engine in ninety seconds
 
@@ -561,7 +562,7 @@ Xray.shared.dns(
         .plain("https://dns.google/dns-query"),
     ]
 )
-Xray.shared.fakeDNS(ipPool: "198.18.0.0/16", poolSize: 512)  // one array entry; both required
+Xray.shared.fakeDNS(ipPool: "198.18.0.0/16", poolSize: 512)  // throws on poolSize < 1; one array entry, both required
 Xray.shared.log(
     level: .warning,     // or .debug / .info / .error / .none; nil omits it
     access: "/path/access.log",  // nil omits it
@@ -718,7 +719,7 @@ rule throw `.invalidInput` instead of failing inside the engine:
 Xray.shared.routingRule(domains:ips:port:network:protocols:inboundTags:destination:) -> XrayRoutingRule
 Xray.shared.routing(domainStrategy:rules:final:) -> XrayRouting
 Xray.shared.dns(hosts:queryStrategy:servers:) -> XrayDNS
-Xray.shared.fakeDNS(ipPool:poolSize:) -> XrayFakeDNS
+Xray.shared.fakeDNS(ipPool:poolSize:) throws -> XrayFakeDNS
 Xray.shared.log(level:access:error:dnsLog:) -> XrayLog
 Xray.shared.tun(tag:listen:name:mtu:gateway:dns:userLevel:...:fileDescriptor:sniffing:) throws -> XrayTunEntry
 Xray.shared.providerFileDescriptor(from: NSObject) throws -> Int32  // pass the provider's packetFlow
@@ -1083,9 +1084,10 @@ well-formed giant request still fails exactly as it would remotely, without
 paying for the round trip. Anything you pass with an `apiVersion`
 the engine does not know fails with "unsupported apiVersion". That failure is also your
 signal that the embedded engine advanced and this wrapper's public methods
-are the ones to prefer. The bare `CGoInvoke` / `CGoFree` C functions stay
-reachable for emergencies; if you call `CGoInvoke` yourself, capture the
-pointer and release it with `CGoFree`.
+are the ones to prefer. The escape hatch is `Xray.shared.sendRawRequest(_:)`,
+which sends a raw JSON document through the same serial lane instead of
+bypassing it: a direct bridge call would queue-hop around the lane that
+serializes every other call.
 
 ## Choosing a server: ping, then connect
 

@@ -160,9 +160,10 @@ final class AssemblyTests: XCTestCase {
         let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
         XCTAssertEqual(value["inbounds"]?[0]?["tag"], .string("tunIn"))
         XCTAssertEqual(value["inbounds"]?[0]?["protocol"], .string("tun"))
-        // No descriptor in tests: no env key, and the engine still
-        // resolves the tun inbound (validate builds the full instance).
-        XCTAssertNil(value["env"])
+        // No descriptor in tests: the document carries an explicitly empty
+        // fd (which the engine reads like a missing one), and the engine
+        // still resolves the tun inbound (validate builds the full instance).
+        XCTAssertEqual(value["env"], .object(["xray.tun.fd": .string("")]))
         try config.validate()
     }
 

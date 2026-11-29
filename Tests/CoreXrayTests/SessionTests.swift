@@ -159,8 +159,11 @@ final class SessionTests: XCTestCase {
         // Default entries carry no sniffing of their own: with no session
         // sniffing either, no key is written (minimal stays minimal).
         XCTAssertNil(entry["sniffing"])
-        // No descriptor, no env key: proxy-mode documents carry no tunnel state.
-        XCTAssertNil(value["env"])
+        // No descriptor, so the document carries an explicitly empty fd:
+        // the apply step overwrites any stale descriptor the engine's
+        // cached copy still holds, and empty counts as missing everywhere
+        // else. Proxy-mode documents (no tun option at all) carry no env.
+        XCTAssertEqual(value["env"], .object(["xray.tun.fd": .string("")]))
     }
 
     func testTunFullSettingsSerializeVerbatim() throws {

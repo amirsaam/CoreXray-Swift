@@ -1,11 +1,5 @@
 import Foundation
 
-// Re-exports the bundled binary target, so advanced users can call the raw
-// `CGoInvoke` / `CGoFree` C entry points with a single `import CoreXray`. The
-// typed API funnels all engine traffic through `Calls/EngineTransport`.
-
-@_exported import LibXray
-
 /// Entry point for everything the bundled libXray engine can do.
 ///
 /// Grab it via `Xray.shared` and call instance methods (`shared.ping(...)`).
