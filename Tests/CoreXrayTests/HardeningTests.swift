@@ -886,6 +886,63 @@ final class HardeningTests: XCTestCase {
         try session.stop()
     }
 
+    // MARK: - Audit R2 (review round 2): feed sanitization
+
+    func testSanitizeFeedDropsNonAllowlistedEnv() throws {
+        let feed: XrayJSONObject = [
+            "env": .object([
+                "xray.location.asset": .string("/tmp/geo"),
+                "EVIL": .string("1"),
+                "xray.tun.fd": .string("9"),
+            ]),
+            "inbounds": .array([]),
+            "outbounds": .array([.object(["tag": .string("direct"), "protocol": .string("freedom")])]),
+        ]
+        let (text, dropped) = try XraySession.sanitizeFeedDocument(feed)
+        XCTAssertEqual(Set(dropped), ["EVIL", "xray.tun.fd"])
+        let object = try decoded(text)
+        XCTAssertEqual(
+            object["env"],
+            .object(["xray.location.asset": .string("/tmp/geo")])
+        )
+    }
+
+    func testSanitizeFeedRejectsNonLoopbackInbound() throws {
+        let feed: XrayJSONObject = [
+            "inbounds": .array([.object([
+                "tag": .string("socks-in"), "protocol": .string("socks"),
+                "listen": .string("0.0.0.0"), "port": .int(1080),
+            ])]),
+            "outbounds": .array([.object(["tag": .string("direct"), "protocol": .string("freedom")])]),
+        ]
+        XCTAssertThrowsError(try XraySession.sanitizeFeedDocument(feed)) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("socks-in"), "got: \(message)")
+            XCTAssertTrue(message.contains("loopback"), "got: \(message)")
+        }
+    }
+
+    func testRemoteJSONFeedWithNonLoopbackInboundThrows() async throws {
+        let doc = #"{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"0.0.0.0","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        HTTPStub.replies[HTTPStub.stubFeed] = HTTPStub.Reply(status: 200, body: Data(doc.utf8))
+        defer { HTTPStub.replies[HTTPStub.stubFeed] = nil }
+        let session = shared.newSession()
+        session.urlSession = HTTPStub.session()
+        session.launchOverride = { _ in XCTFail("must not launch an unsanitized document") }
+        defer { session.launchOverride = nil }
+        do {
+            try await session.start(remoteSubscription: HTTPStub.stubFeed, deadline: 10, timeoutSeconds: 5)
+            XCTFail("expected .invalidInput")
+        } catch let error as XrayError {
+            guard case .invalidInput = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+        }
+        XCTAssertNil(session.connectedSince)
+    }
+
     // MARK: - Audit R11: offline section list parity with the engine
 
     func testOfflineSectionListMatchesEngine() throws {

@@ -1374,7 +1374,10 @@ public final class XraySession: @unchecked Sendable {
     /// auto-refreshes. `http(s)` requires status 200; anything else
     /// (including `file:` URLs, handy for tests and bundled feeds) is
     /// accepted as-is. A feed that parses as a JSON object launches as a
-    /// full document; anything else converts as share links. When
+    /// full document; anything else converts as share links. A JSON feed
+    /// is scrubbed before launch (only the asset-directory `env` keys
+    /// survive; inbounds must bind loopback), because the feed comes from
+    /// the network and the engine applies document `env` process-wide. When
     /// `assetDirectory` is given it becomes the
     /// download location unless something already named one: explicit
     /// options environment wins first, then an `xray.location.asset`
@@ -1526,18 +1529,71 @@ public final class XraySession: @unchecked Sendable {
             return (unwrapped, resolved)
         }
         // A feed that is already a full JSON document launches as one: the
-        // share-link converter drops JSON documents, so routing the feed
-        // through `.shareLinks` here would fail after the top-up above
-        // already ran. A raw link feed never parses as a JSON object, so
-        // this branch only fires on real documents.
-        if Self.tolerantDict(from: unwrapped) != nil {
-            try await start(.json(unwrapped), options: resolved, deadline: deadline)
+        // share-link converter drops JSON documents (verified live, like
+        // vmess and wireguard links), so routing the feed through
+        // `.shareLinks` would throw after the top-up above already ran.
+        // A raw link feed never parses as a JSON object, so this branch
+        // only fires on real documents.
+        if let feed = Self.tolerantDict(from: unwrapped) {
+            // The feed comes from the network but the engine applies every
+            // `env` key process-wide, so the document is scrubbed first:
+            // only the asset-directory keys survive, and inbounds must
+            // already bind loopback. See `sanitizeFeedDocument`.
+            let (sanitized, dropped) = try Self.sanitizeFeedDocument(feed)
+            if !dropped.isEmpty {
+                log("subscription document dropped untrusted env keys: \(dropped.sorted().joined(separator: ", "))")
+            }
+            try await start(.json(sanitized), options: resolved, deadline: deadline)
             return
         }
         try await start(.shareLinks(unwrapped), options: resolved, deadline: deadline)
     }
 
     // MARK: - Private
+
+    /// Document `env` keys a subscription JSON feed may keep through the
+    /// one-call start. The engine applies every document `env` key to the
+    /// whole process, so a network feed must not smuggle process state:
+    /// only the geo asset directory survives (the top-up above may have
+    /// set it from the feed itself). Everything else, including any
+    /// `xray.tun.fd` the feed ships, is dropped and reported.
+    private static let feedEnvAllowList: Set<String> = [
+        "xray.location.asset", "XRAY_LOCATION_ASSET",
+    ]
+
+    /// Scrubs a subscription JSON document before launch, returning the
+    /// launchable text plus the dropped `env` keys for the log. Inbounds
+    /// travel verbatim except the listen address: provider launches can
+    /// only bind loopback, so an explicit off-loopback listen throws
+    /// instead of launching a document the provider path cannot honor.
+    /// TUN inbounds are exempt (the engine ignores their listen), and a
+    /// missing listen passes through exactly as the manual path would
+    /// launch it. Hand-built documents via `configuration(.json(...))`
+    /// are the caller's own and are never scrubbed.
+    internal static func sanitizeFeedDocument(_ feed: XrayJSONObject) throws -> (json: String, dropped: [String]) {
+        var doc = feed
+        var dropped: [String] = []
+        if var env = doc["env"]?.objectValue {
+            for key in env.keys where !feedEnvAllowList.contains(key) {
+                env.removeValue(forKey: key)
+                dropped.append(key)
+            }
+            doc["env"] = .object(env)
+        }
+        if case .array(let inbounds) = doc["inbounds"] {
+            for inbound in inbounds {
+                guard case .object(let entry) = inbound else { continue }
+                if entry["protocol"]?.stringValue == "tun" { continue }
+                if let listen = entry["listen"]?.stringValue,
+                   !["127.0.0.1", "localhost", "::1"].contains(listen) {
+                    throw XrayError.invalidInput(
+                        "subscription document binds inbound '\(entry["tag"]?.stringValue ?? "?")' to \(listen): provider launches only bind loopback"
+                    )
+                }
+            }
+        }
+        return (try EngineTransport.serialize(.object(doc)), dropped)
+    }
 
     /// Geo databases a launch will need, read from the once-decoded feed
     /// plus the typed options, without converting, transforming, or
