@@ -104,9 +104,12 @@ internal final class EngineTransport {
     /// answer comes back the same way (`String(cString:)`): a response
     /// that is not valid UTF-8 is repaired with replacement characters
     /// rather than trapping, and a bridge that returns an
-    /// unterminated pointer would over-read. Both are engine-side
-    /// invariants this layer trusts, since every bundled binary has held
-    /// them. If `CGoInvoke` itself wedges, the lane wedges with it: every
+    /// unterminated pointer would over-read. All four hold by the pinned
+    /// engine's contract (input copied via C.GoString, output malloc'd
+    /// for `CGoFree`, `runXray` blocking until up, `testXray` applying
+    /// document `env`): verified against the libXray/xray-core sources
+    /// at the pinned tag, not just trusted from binaries. If `CGoInvoke`
+    /// itself wedges, the lane wedges with it: every
     /// later call queues behind it forever. `health()` detects this state
     /// (bounded round-trip); recovery is a process restart, because only
     /// the engine owns its stuck goroutine.

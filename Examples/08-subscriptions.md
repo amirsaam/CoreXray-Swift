@@ -32,8 +32,8 @@ No secret and no armor header → the text returns as-is.
 
 ```swift
 // Links become outbounds through the engine's converter. Keeps vless,
-// trojan, ss, socks (and base64 blobs of those); drops vmess,
-// hysteria2, wireguard, and raw {"outbounds":[...]} JSON. A feed of
+// trojan, ss, socks, hysteria2 (and base64 blobs of those); drops vmess,
+// wireguard, and raw {"outbounds":[...]} JSON. A feed of
 // only dropped kinds throws "no valid outbound found". Report that
 // as "no supported servers in this subscription", not a crash. A feed
 // that is a full JSON document does not go through this path: hand it

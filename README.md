@@ -323,9 +323,9 @@ one outbound object, never a full document, which goes through
 - `configuration(.json(_))` stores text untouched. No validation happens here; that is
   `validate()`'s job.
 - `configuration(.shareLinks(_):ageSecret:)` accepts `vless://`,
-  `trojan://`, `ss://`, and `socks://` links, one link,
+  `trojan://`, `ss://`, `socks://`, and `hysteria2://` links, one link,
   newline-separated mixed feeds, or a base64 blob of those. Verified
-  against the bundled engine: `vmess://`, `hysteria2://`, `wireguard://`,
+  against the bundled engine: `vmess://`, `wireguard://`,
   and `{"outbounds":[...]}` JSON blobs are dropped by its converter, so a
   feed of only those throws `XrayError` ("no valid outbound found").
   Entries the engine cannot build are dropped instead of failing the call;
@@ -998,7 +998,7 @@ let config = try Xray.shared.configuration(.shareLinks(plain))
 ```
 
 What the converter keeps is engine behavior, verified against the bundled
-build: `vless://`, `trojan://`, `ss://`, `socks://`, newline-separated
+build: `vless://`, `trojan://`, `ss://`, `socks://`, `hysteria2://`, newline-separated
 feeds, and base64 blobs of those. `vmess://`, `hysteria2://`,
 `wireguard://`, and raw `{"outbounds":[...]}` JSON blobs are dropped. A
 feed of only dropped kinds throws "no valid outbound found". Age armor is
@@ -1235,8 +1235,8 @@ mock at all.
   taken from the `LibXrayAPIVersion` in upstream `invoke_model.go` (and please
   open an issue so the next core-update PR also carries the fix).
 - **"no valid outbound found".** The engine declined every entry you passed.
-  The bundled converter keeps `vless://`, `trojan://`, `ss://`, and
-  `socks://` (plus base64 of those) and drops `vmess://`, `hysteria2://`,
+  The bundled converter keeps `vless://`, `trojan://`, `ss://`, `socks://`,
+  and `hysteria2://` (plus base64 of those) and drops `vmess://`,
   `wireguard://`, and `{"outbounds":[...]}` JSON. A feed of only dropped
   kinds throws this. A bare `vless://uuid@host:443` without scheme defaults
   will not build either. Validate with `validate()` for detail on a JSON

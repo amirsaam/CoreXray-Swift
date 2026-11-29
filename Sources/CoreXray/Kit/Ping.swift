@@ -43,7 +43,10 @@ public struct XrayPingResult: Decodable, Sendable {
     /// away here and the reason stays in `failureReason`.
     public let latencyMilliseconds: Int
 
-    /// The engine's failure reason when `succeeded` is false.
+    /// The engine's failure reason when `succeeded` is false. Timeouts
+    /// read as context-deadline errors, refused routes as transport
+    /// errors, so the two are told apart here even though both report a
+    /// zero latency.
     public let failureReason: String?
 
     /// Synthesized locally when the engine's answer for one target of

@@ -31,11 +31,11 @@ public struct XrayConfig: Sendable {
     }
 
     /// Builds a configuration from proxy share links: one `vless://`,
-    /// `trojan://`, `ss://`, or `socks://` link, many newline-separated,
-    /// a base64 blob of those, or an Age-encrypted export (with
-    /// `ageSecret`). Verified against the bundled engine: `vmess://`,
-    /// `hysteria2://`, `wireguard://`, and `{"outbounds":[...]}` JSON
-    /// blobs are dropped by its converter, so a feed of only those
+    /// `trojan://`, `ss://`, `socks://`, or `hysteria2://` link, many
+    /// newline-separated, a base64 blob of those, or an Age-encrypted
+    /// export (with `ageSecret`). Verified against the bundled engine:
+    /// `vmess://`, `wireguard://`, and `{"outbounds":[...]}` JSON blobs are
+    /// dropped by its converter, so a feed of only those
     /// throws `XrayError` ("no valid outbound found"). Entries the
     /// engine cannot build are dropped; if nothing survives, throws.
     internal init(shareLinks: String, ageSecret: String? = nil) throws {
