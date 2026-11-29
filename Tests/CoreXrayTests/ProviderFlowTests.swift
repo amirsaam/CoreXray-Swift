@@ -119,7 +119,7 @@ final class ProviderFlowTests: XCTestCase {
         let config = try XraySession().build(.json(json), options: .init(geoCheck: false))
         HTTPStub.replies = [HTTPStub.stubSite: HTTPStub.Reply(status: 200, body: Data([0x0A, 0x02, 0x00, 0x00]))]
         defer { HTTPStub.replies = [:] }
-        var downloader = Xray.shared.geoDownloader(geoSiteURL: HTTPStub.stubSite)
+        let downloader = Xray.shared.geoDownloader(geoSiteURL: HTTPStub.stubSite)
         downloader.urlSession = HTTPStub.session()
         _ = try await Xray.shared.ensureAssets(for: config, in: tempDir, downloader: downloader)
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("geosite.dat").path))

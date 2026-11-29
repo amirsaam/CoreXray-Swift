@@ -346,7 +346,7 @@ final class TrafficTests: XCTestCase {
         var dog: XrayTrafficWatchdog? = try Xray.shared.trafficWatchdog(
             port: port, interval: 0.01, stalledAfter: 0.05, timeoutSeconds: 1
         ) { counter.increment() }
-        weak var weakDog = dog
+        weak let weakDog = dog
         dog?.start()
         dog = nil
         for _ in 0 ..< 40 {
@@ -362,7 +362,7 @@ final class TrafficTests: XCTestCase {
         var first: XrayTrafficWatchdog? = try Xray.shared.trafficWatchdog(
             port: port, interval: 0.01, stalledAfter: 0.05, timeoutSeconds: 1
         ) { releasedCounter.increment() }
-        weak var weakFirst = first
+        weak let weakFirst = first
         first?.start()
         first = nil
         // Control on the same closed port: proves the setup would fire

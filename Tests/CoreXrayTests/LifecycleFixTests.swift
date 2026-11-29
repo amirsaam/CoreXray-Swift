@@ -311,13 +311,15 @@ final class LifecycleFixTests: XCTestCase {
     // MARK: - Audit R5: health waits for a busy lane instead of crying wedged
 
     func testHealthWaitsForBusyLane() async throws {
-        let holder = Task.detached { EngineTransport.testHoldLane(seconds: 3) }
+        // Held past the 5s probe timeout: without the busy-wait the probe
+        // would queue, time out, and report a wedge that never existed.
+        let holder = Task.detached { EngineTransport.testHoldLane(seconds: 7) }
         try await Task.sleep(nanoseconds: 500_000_000)
         let start = Date()
         let running = try Xray.shared.health()
         XCTAssertFalse(running, "no engine runs in this test")
         XCTAssertGreaterThanOrEqual(
-            Date().timeIntervalSince(start), 2.5,
+            Date().timeIntervalSince(start), 6.0,
             "health must wait for the lane, not time out against the queue"
         )
         await holder.value

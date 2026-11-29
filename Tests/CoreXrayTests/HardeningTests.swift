@@ -720,7 +720,7 @@ final class HardeningTests: XCTestCase {
             HTTPStub.stubIP: HTTPStub.Reply(status: 200, body: Data([0x0A, 0x02, 0x00, 0x00])),
             HTTPStub.stubSite: HTTPStub.Reply(status: 404, body: Data()),
         ]
-        var downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
+        let downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
         downloader.urlSession = HTTPStub.session()
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreXrayGeoTaxonomyTests")
