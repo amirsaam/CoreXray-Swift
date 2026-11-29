@@ -6,8 +6,9 @@ tag bookkeeping.
 It accepts exactly two inputs, never a full document. For full documents,
 see `01`:
 
-- `.shareLinks(_)` takes `vless://`, `trojan://`, `ss://`, or `socks://`.
-  Pass one link, many newline-separated links, or a base64 blob of those.
+- `.shareLinks(_)` takes `vless://`, `trojan://`, `ss://`, `socks://`,
+  or `hysteria2://` links. Pass one link, many newline-separated links,
+  or a base64 blob of those.
 - `.outboundJson(_)` takes one outbound object
   (`{"protocol": ..., "tag": ..., ...}`). The assembler wraps it as the outbounds.
 
@@ -85,7 +86,6 @@ var a = engine.assembler(.shareLinks(winnerLink))
 a.socks = nil
 a.dnsRelay = nil
 a.tun = try engine.tun(
-    // name: "utun7",              // default nil: engine picks
     gateway: ["198.18.0.1/15"],    // must match the provider's tunnel subnet
     autoSystemRoutingTable: ["0.0.0.0/0"],  // default route through the tunnel
     fileDescriptor: fd             // handed off; engine reads the fd itself
@@ -111,7 +111,9 @@ Notes for production:
   is set without an explicit interface. Pass `autoSystemRoutingTable`
   for self-routing-loop protection.
 - Launching a descriptor-less TUN document clears stale `xray.tun.fd` from
-  the process. Assembling alone never touches process state. The engine
+  the process and writes an explicitly empty value into the launched
+  document's `env`, which overwrites the copy the engine cached.
+  Assembling alone never touches process state. The engine
   applies `env` but never unsets it.
 - `patch` runs after everything, including the TUN env merge. Inspect
   `config.json` when a key you set seems to vanish.

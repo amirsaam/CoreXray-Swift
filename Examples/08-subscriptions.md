@@ -61,7 +61,9 @@ enforced by a wall clock, not the request idle timer: a server that drips
 bytes still ends in about `timeoutSeconds`. The launch runs under the
 separate `deadline`, so the whole call ends within about `timeoutSeconds`
 plus `deadline`. A feed that parses as a JSON object launches as a full
-document; anything else converts as share links. Bigger or slower fails:
+document; anything else converts as share links. JSON feeds are scrubbed
+before launch: only the asset-directory `env` keys survive, and inbounds
+must bind loopback. Bigger or slower fails:
 
 ```swift
 try await session.start(

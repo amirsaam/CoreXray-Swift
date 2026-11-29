@@ -12,7 +12,7 @@ if try session.isRunning() { /* show Disconnect */ }
 ## `version()`. Which engine build is this?
 
 ```swift
-// Answers e.g. "26.10.31": the Xray-core compiled into the framework.
+// Answers e.g. "26.11.9": the Xray-core compiled into the framework.
 // Compare against your minimum before enabling features a newer core added.
 let v = try engine.version()
 ```

@@ -125,7 +125,7 @@ reproduce this attached. Diagnose it in `Settings → Privacy → Analytics
 → Analytics Data`: a `JetsamEvent` with reason `per-process-limit`
 naming your provider is the fingerprint.
 
-A 70 MB *setting* is the client own guard, not the system
+A 70 MB *setting* is the client's own guard, not the system
 ceiling, and the engine still dies at 50 regardless of the UI.
 (Streisand exposes its own memory-limitation toggle in
 settings. That is app-level policy, not an entitlement.) The only published
@@ -163,14 +163,11 @@ geo plus provider overhead must stay under 50. The same cap does not
 cover the calls before the first launch (`ping`, `validate`, geo
 inventory): keep those off the provider, or at least off giant
 databases. Upstream suggests leaving ~20 MiB for the running proxy on
-top of startup peak. Measure with
-`os_proc_available_memory()`. It will not stop a leak.
-
-`os_proc_available_memory()` inside
-the provider reports what jetsam allows right now. Sample it
-next to traffic snapshots in beta builds. When a drop correlates with
-near-zero headroom instead of a stall, it is a memory kill, not a
-network failure. The fix is footprint, not reconnect logic.
+top of startup peak. Sample `os_proc_available_memory()` next to traffic
+snapshots in beta builds: it reports what jetsam allows right now, and
+a drop that correlates with near-zero headroom is a memory kill, not a
+network failure. The fix is footprint, not reconnect logic. It will not
+stop a leak.
 
 Keep logging out of memory. Use a file sink with a serial queue (05).
 Never accumulate lines in the provider. The 200-line ring buffer is the
@@ -220,8 +217,9 @@ Four rules that make it correct:
    inbound handshake. TUN mode does not.
 2. `domainStrategy` decides how strictly domains match. `.asIs` matches
    only what sniffing/DNS recovered. `.ipIfNonMatch` falls back to IP
-   (geoip) rules when no domain is known. It is the default
-   for TUN. Set it on `routing()` deliberately.
+   (geoip) rules when no domain is known. Set it explicitly on
+   `routing()`: a nil strategy omits the key and the engine falls back
+   to its own default, which may not suit a tunnel.
 3. Stage files instead of bundling them. Ship no `.dat` in the
    provider. Copy only referenced ones into the group container. A
    config update that drops the last `geosite:` rule deletes the
@@ -241,7 +239,7 @@ try await manager.loadFromPreferences()
 manager.providerProtocol = {
     let p = NETunnelProviderProtocol()
     p.providerBundleIdentifier = "com.yourapp.Tunnel"
-    p.serverAddress = "BomBom"   // cosmetic
+    p.serverAddress = "VPN"   // cosmetic
     return p
 }()
 manager.isEnabled = true

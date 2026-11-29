@@ -70,7 +70,7 @@ In `Package.swift`:
 ```swift
 .package(
     url: "https://github.com/amirsaam/CoreXray-Swift.git",
-    .upToNextMinor(from: "261031.1.0")
+    .upToNextMinor(from: "261109.1.1")
 )
 ```
 
@@ -84,20 +84,20 @@ Pick Up To Next Minor Version in Xcode's requirement dropdown (or write
 - Major is the package major: a breaking Swift API reshape.
 - Minor is the package minor: additions and fixes.
 
-`261031.1.0` is core 26.10.31 with Swift code 1.0. The trailing pair
+`261109.1.1` is core 26.11.9 with Swift code 1.1. The trailing pair
 fingerprints the Swift code only: if the core moves but the Swift
-layer is untouched, the numbers carry over, so `260115.1.0` following
-`261031.1.0` means the Swift code is unchanged. A Swift change on the
-same core bumps the tail: `261031.1.0` to `261031.1.1`.
+layer is untouched, the numbers carry over, so a core bump with an
+unchanged Swift layer keeps the `1.1` tail. A Swift change on the
+same core bumps the tail.
 
-`.upToNextMinor(from: "261031.1.0")` allows `>=261031.1.0, <261031.2.0`, so
+`.upToNextMinor(from: "261109.1.1")` allows `>=261109.1.1, <261109.2.0`, so
 Swift fixes on the same core arrive on the next resolve, while a Swift major
-(`261031.2.0`) or a new core epoch never applies automatically. `.exact`
+(`261109.2.0`) or a new core epoch never applies automatically. `.exact`
 pins the version.
 
 Each version downloads once (~100 MB): SwiftPM fetches the zip
 from XTLS, checks the checksum, and unpacks it; later builds reuse the
-cached framework. Resolving `261031.1.0` embeds the engine
+cached framework. Resolving `261109.1.1` embeds the engine
 that tag's `Package.swift` names. No binaries are committed here.
 
 Tags under the previous date-based scheme (`26.10.31`, `v26.10.31`) were
@@ -627,7 +627,7 @@ Xray.shared.writeGeoInventory(database: String, kind: XrayGeoDatabase, in: URL) 
 Xray.shared.proxyConfiguration(_ source: XrayAssemblySource, remarks: String? = nil, socksPort: Int? = 10808, httpPort: Int? = nil, dnsRelay: Bool = true, routing: XrayRouting? = nil, dns: XrayDNS? = nil, log: XrayLog? = nil, credentials: XrayCredentials? = nil, environment: [String: String]? = nil, geoCheck: Bool = true, diagnostics: ((String) -> Void)? = nil) throws -> XrayConfig
 ```
 
-- `version()` answers, for example, "26.10.29", the Xray-core build compiled
+- `version()` answers, for example, "26.11.9", the Xray-core build compiled
   into the framework. `health()` is the watchdog probe: false when nothing is
   running, true when an instance is up and answering, and a throw when the
   bridge itself is wedged. Each call answers within ~5
@@ -852,8 +852,7 @@ via `XraySessionOptions.environment`), then the process environment
 under the same spellings, then the engine's fixed fallbacks
 (`/usr/local/share/xray`, `/usr/share/xray`, `/opt/share/xray`), and the
 executable's directory only when no location is set anywhere (this mirrors
-`GetAssetLocation` in Xray-core's `common/platform`, verified at
-v26.10.31). A missing, empty,
+`GetAssetLocation` in Xray-core's `common/platform`). A missing, empty,
 or garbage file throws `.geoAssets`, naming the database and every directory
 searched. Plain domains and CIDRs never trigger the check;
 `XraySessionOptions.geoCheck: false` turns it off. `ext:` references are checked the same way by filename: a bare

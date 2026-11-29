@@ -31,7 +31,9 @@ ms.failureReason         // String?. The engine's text, nil on success
 
 Failed measurements normalize to `0` with a reason. The engine internal
 sentinels (`10000` / `11000`) never leak into the UI. If you see one,
-report it as a package bug.
+report it as a package bug. Timeouts and refused routes are told apart
+by the reason text: timeouts read as context-deadline errors, refusals
+as transport errors.
 
 ## Pinging all configs (the server-list flow)
 

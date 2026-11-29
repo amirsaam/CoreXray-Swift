@@ -22,7 +22,8 @@ let session = engine.newSession { print("[xray]", $0) }
 // From text you already hold (paste box, keychain, app-group file):
 let config = try engine.configuration(.json(savedText))
 
-// From disk. The file is read and capped at the engine's 16 MiB limit:
+// From disk, read as-is. The 16 MiB request cap applies when the
+// document crosses the bridge (launch, validate), not at read time:
 let fromDisk = try engine.configuration(.json(try String(contentsOf: url)))
 
 // Edit the document without leaving Swift: parse to the typed tree,

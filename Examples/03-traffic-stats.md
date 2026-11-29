@@ -2,7 +2,7 @@
 
 Counters require a metrics endpoint: `metricsPort` on the assembly
 or `metricsPort` in `options`. The endpoint binds loopback only and
-serves the engine pprof block. Keep the port unadvertised.
+serves the engine's `/debug/vars` counters. Keep the port unadvertised.
 
 ## Step 1. Poll snapshots
 
@@ -103,7 +103,7 @@ let watchdog = try engine.trafficWatchdog(
     port: 24242,
     interval: 10,       // poll cadence
     stalledAfter: 60    // silence that counts as a stall
-) { Task { await rebuild() } }    // hop off. The callback must return fast
+) { [weak self] in Task { await self?.rebuild() } }    // hop off. The callback must return fast
 watchdog.start()
 // ... session ends:
 watchdog.stop()

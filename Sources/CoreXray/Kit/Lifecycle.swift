@@ -4,7 +4,7 @@ import Foundation
 // the launch/stop pair `XraySession` funnels into.
 
 extension Xray {
-    /// Xray-core version compiled into the framework, e.g. "26.10.29".
+    /// Xray-core version compiled into the framework, e.g. "26.11.9".
     public func version() throws -> String {
         try LifecycleCalls.version()
     }
