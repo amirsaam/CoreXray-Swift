@@ -698,6 +698,15 @@ public final class XraySession: @unchecked Sendable {
         return nil
     }
 
+    /// Host plus path without query or fragment for error text:
+    /// subscription URLs normally carry the account token, and error
+    /// text lands in app logs, crash reports, and support screenshots.
+    /// The fetch log line already prints the host only.
+    internal static func redactedURL(_ url: URL) -> String {
+        let shown = (url.host ?? "") + url.path
+        return shown.isEmpty ? "subscription" : shown
+    }
+
     /// Clears a stale TUN descriptor from the process before launching
     /// a document that carries a TUN inbound but no descriptor of its
     /// own: the engine applies document `env` into its process at start
@@ -724,12 +733,38 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// `Task.sleep(for:)` needs iOS 16; the nanosecond form goes back
-    /// to iOS 13, which this package still supports. Clamped: a negative
+    /// `Task.sleep(for:)` needs iOS 16; the nanosecond form is available on
+    /// every supported OS version (floor iOS 15). Clamped: a negative
     /// deadline becomes zero, an absurd one saturates instead of
     /// trapping the `UInt64` conversion.
     private static func nanoseconds(_ seconds: TimeInterval) -> UInt64 {
         UInt64(min(max(seconds, 0), 1e9) * 1_000_000_000)
+    }
+
+    /// Races an operation against a wall-clock budget: whichever finishes
+    /// first wins, the loser is cancelled, and the group scope waits for
+    /// both before returning. The timer's throw is the budget error; the
+    /// operation's own failure passes through untouched when it loses
+    /// honestly. Used where an idle timeout is not enough: an idle timer
+    /// restarts on every byte, so a dripping server holds the call
+    /// forever. The overall budget does not restart.
+    private static func withBudget<T>(
+        seconds: TimeInterval,
+        timeout: @autoclosure @escaping () -> Error,
+        operation: @Sendable @escaping () async throws -> T
+    ) async throws -> T {
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask(operation: operation)
+            group.addTask {
+                try await Task.sleep(nanoseconds: Self.nanoseconds(seconds))
+                throw timeout()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw CancellationError()
+            }
+            return first
+        }
     }
 
     /// First-wins latch for the deadline race below. Two detached tasks
@@ -1338,7 +1373,9 @@ public final class XraySession: @unchecked Sendable {
     /// fetched fresh every call: nothing is cached, nothing
     /// auto-refreshes. `http(s)` requires status 200; anything else
     /// (including `file:` URLs, handy for tests and bundled feeds) is
-    /// accepted as-is. When `assetDirectory` is given it becomes the
+    /// accepted as-is. A feed that parses as a JSON object launches as a
+    /// full document; anything else converts as share links. When
+    /// `assetDirectory` is given it becomes the
     /// download location unless something already named one: explicit
     /// options environment wins first, then an `xray.location.asset`
     /// inside the feed JSON's own `env`, then the directory itself.
@@ -1361,120 +1398,141 @@ public final class XraySession: @unchecked Sendable {
         deadline: TimeInterval = 30,
         timeoutSeconds: TimeInterval = 30
     ) async throws {
-        log("fetching subscription from \(url.host ?? url.path)")
-        let text: String
-        do {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = timeoutSeconds
-            // Stream, don't buffer: `data(for:)` would park an entire
-            // hostile body in memory before the cap below ever runs.
-            // The cap is enforced per byte, so an unknown or lying
-            // length can only cost the cap, never the machine.
-            let cap = EngineTransport.maxRequestBytes
-            let (bytes, response) = try await urlSession.bytes(for: request)
-            if let http = response as? HTTPURLResponse {
-                guard http.statusCode == 200 else {
-                    throw XrayError.bridgeFailed("subscription fetch returned HTTP \(http.statusCode)")
+        // Fetch and geo top-up share one overall budget (`timeoutSeconds`),
+        // enforced by a wall clock, not the request's idle timer: an idle
+        // timer restarts on every byte, so a dripping server or mirror
+        // would hold the call forever. The launch below runs under the
+        // separate `deadline`, so the whole call ends within about
+        // `timeoutSeconds` plus `deadline`.
+        let (unwrapped, resolved): (String, XraySessionOptions) = try await Self.withBudget(
+            seconds: timeoutSeconds,
+            timeout: XrayError.timedOut("subscription fetch and geo top-up exceeded its \(timeoutSeconds)s budget")
+        ) {
+            self.log("fetching subscription from \(url.host ?? url.path)")
+            let text: String
+            do {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = timeoutSeconds
+                // Stream, don't buffer: `data(for:)` would park an entire
+                // hostile body in memory before the cap below ever runs.
+                // The cap is enforced per byte, so an unknown or lying
+                // length can only cost the cap, never the machine.
+                let cap = EngineTransport.maxRequestBytes
+                let (bytes, response) = try await self.urlSession.bytes(for: request)
+                if let http = response as? HTTPURLResponse {
+                    guard http.statusCode == 200 else {
+                        throw XrayError.bridgeFailed("subscription fetch returned HTTP \(http.statusCode)")
+                    }
+                    if http.expectedContentLength > Int64(cap) {
+                        throw XrayError.invalidInput(
+                            "subscription feed declares \(http.expectedContentLength) bytes, past the \(cap)-byte cap"
+                        )
+                    }
                 }
-                if http.expectedContentLength > Int64(cap) {
-                    throw XrayError.invalidInput(
-                        "subscription feed declares \(http.expectedContentLength) bytes, past the \(cap)-byte cap"
-                    )
+                var data = Data()
+                if let expected = (response as? HTTPURLResponse)?.expectedContentLength,
+                   expected > 0, expected < Int64(cap) {
+                    data.reserveCapacity(Int(expected))
                 }
-            }
-            var data = Data()
-            if let expected = (response as? HTTPURLResponse)?.expectedContentLength,
-               expected > 0, expected < Int64(cap) {
-                data.reserveCapacity(Int(expected))
-            }
-            // Chunked: checking the cap per byte on a hostile multi-MB
-            // body still walks every byte. Accumulate in 4 KiB pieces
-            // and check per piece instead.
-            var chunk = [UInt8]()
-            chunk.reserveCapacity(4096)
-            func flushChunk() throws {
-                data.append(contentsOf: chunk)
-                chunk.removeAll(keepingCapacity: true)
-                guard data.count <= cap else {
-                    throw XrayError.invalidInput(
-                        "subscription feed exceeds the \(cap)-byte cap"
-                    )
+                // Chunked: checking the cap per byte on a hostile multi-MB
+                // body still walks every byte. Accumulate in 4 KiB pieces
+                // and check per piece instead.
+                var chunk = [UInt8]()
+                chunk.reserveCapacity(4096)
+                func flushChunk() throws {
+                    data.append(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                    guard data.count <= cap else {
+                        throw XrayError.invalidInput(
+                            "subscription feed exceeds the \(cap)-byte cap"
+                        )
+                    }
                 }
-            }
-            for try await byte in bytes {
-                chunk.append(byte)
-                if chunk.count >= 4096 {
+                for try await byte in bytes {
+                    chunk.append(byte)
+                    if chunk.count >= 4096 {
+                        try flushChunk()
+                    }
+                }
+                if !chunk.isEmpty {
                     try flushChunk()
                 }
-            }
-            if !chunk.isEmpty {
-                try flushChunk()
-            }
-            guard let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
-                throw XrayError.invalidInput("subscription at \(url) is empty or not text")
-            }
-            text = decoded
-        } catch let error as XrayError {
-            throw error
-        } catch {
-            // Cancellation is cooperative, never a fetch failure: rethrow
-            // it untouched so callers can distinguish cancel from error.
-            if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
-                throw CancellationError()
-            }
-            // A timeout is a timeout: report it as one so the caller
-            // retries with a longer budget instead of debugging a
-            // document that was never even fetched.
-            if (error as NSError).code == NSURLErrorTimedOut {
-                throw XrayError.timedOut("subscription fetch exceeded its \(timeoutSeconds)s budget")
-            }
-            // The taxonomy has five cases and this is the honest one:
-            // the fetch failed outside the engine, and the step is
-            // named so retries know where to look (XrayDNS, route,
-            // server) instead of re-checking the document.
-            throw XrayError.bridgeFailed("subscription fetch (network) failed: \(error.localizedDescription)")
-        }
-        let unwrapped = try Xray.shared.decodeSubscription(text, ageSecret: ageSecret)
-        var resolved = options ?? Xray.shared.options()
-        if let assetDirectory {
-            var env = resolved.environment ?? [:]
-            // Either spelling counts: the engine reads the dotted name
-            // first and the underscore one second, so a caller-set
-            // `XRAY_LOCATION_ASSET` already answers the lookup and must
-            // not be overridden. Next wins a feed that pins its own
-            // geodata in its JSON `env` (the databases travel with the
-            // feed); the explicit directory is the last resort.
-            // One decode for the whole top-up: the asset lookup and both
-            // reference scans below share it, and the launch's own build
-            // parses once more for validation. Two parses total of a
-            // capped feed instead of four. A raw link feed decodes to
-            // nil, which every scan below already treats as "no JSON".
-            let feed = Self.tolerantDict(from: unwrapped)
-            if env["xray.location.asset"] == nil && env["XRAY_LOCATION_ASSET"] == nil {
-                env["xray.location.asset"] = Self.feedEnvAsset(in: feed) ?? assetDirectory.path
-            }
-            resolved.environment = env
-            let topUpDirectory = URL(
-                fileURLWithPath: env["xray.location.asset"] ?? env["XRAY_LOCATION_ASSET"] ?? assetDirectory.path
-            )
-            // Top up without assembling twice: scan the feed text plus
-            // the typed options for geo references (no conversion, no
-            // transform, no gate), fetch what is missing, then run the
-            // single real build with the gate on.
-            let needed = Self.referencedDatabases(feed: feed, options: resolved)
-            if !needed.isEmpty {
-                _ = try await Xray.shared.ensureAssets(for: nil, databases: needed, in: topUpDirectory)
-            }
-            // External files have no downloader behind them: fail here,
-            // naming the file and where it must be placed, instead of
-            // launching into the gate's refusal a moment later.
-            let external = Self.referencedExternalFiles(feed: feed, options: resolved)
-            if !external.isEmpty {
-                let docEnv: XrayJSONObject? = resolved.environment.map { env in
-                    Dictionary(uniqueKeysWithValues: env.map { ($0.key, XrayJSONValue.string($0.value)) })
+                guard let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
+                    throw XrayError.invalidInput("subscription at \(Self.redactedURL(url)) is empty or not text")
                 }
-                try XrayGeoAssets.check(externalFiles: external, env: docEnv)
+                text = decoded
+            } catch let error as XrayError {
+                throw error
+            } catch {
+                // Cancellation is cooperative, never a fetch failure: rethrow
+                // it untouched so callers can distinguish cancel from error.
+                if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                    throw CancellationError()
+                }
+                // A timeout is a timeout: report it as one so the caller
+                // retries with a longer budget instead of debugging a
+                // document that was never even fetched.
+                if (error as NSError).code == NSURLErrorTimedOut {
+                    throw XrayError.timedOut("subscription fetch exceeded its \(timeoutSeconds)s budget")
+                }
+                // The taxonomy has five cases and this is the honest one:
+                // the fetch failed outside the engine, and the step is
+                // named so retries know where to look (XrayDNS, route,
+                // server) instead of re-checking the document.
+                throw XrayError.bridgeFailed("subscription fetch (network) failed: \(error.localizedDescription)")
             }
+            let unwrapped = try Xray.shared.decodeSubscription(text, ageSecret: ageSecret)
+            var resolved = options ?? Xray.shared.options()
+            if let assetDirectory {
+                var env = resolved.environment ?? [:]
+                // Either spelling counts: the engine reads the dotted name
+                // first and the underscore one second, so a caller-set
+                // `XRAY_LOCATION_ASSET` already answers the lookup and must
+                // not be overridden. Next wins a feed that pins its own
+                // geodata in its JSON `env` (the databases travel with the
+                // feed); the explicit directory is the last resort.
+                // One decode for the whole top-up: the asset lookup and both
+                // reference scans below share it, and the launch's own build
+                // parses once more for validation. Two parses total of a
+                // capped feed instead of four. A raw link feed decodes to
+                // nil, which every scan below already treats as "no JSON".
+                let feed = Self.tolerantDict(from: unwrapped)
+                if env["xray.location.asset"] == nil && env["XRAY_LOCATION_ASSET"] == nil {
+                    env["xray.location.asset"] = Self.feedEnvAsset(in: feed) ?? assetDirectory.path
+                }
+                resolved.environment = env
+                let topUpDirectory = URL(
+                    fileURLWithPath: env["xray.location.asset"] ?? env["XRAY_LOCATION_ASSET"] ?? assetDirectory.path
+                )
+                // Top up without assembling twice: scan the feed text plus
+                // the typed options for geo references (no conversion, no
+                // transform, no gate), fetch what is missing, then run the
+                // single real build with the gate on.
+                let needed = Self.referencedDatabases(feed: feed, options: resolved)
+                if !needed.isEmpty {
+                    _ = try await Xray.shared.ensureAssets(for: nil, databases: needed, in: topUpDirectory)
+                }
+                // External files have no downloader behind them: fail here,
+                // naming the file and where it must be placed, instead of
+                // launching into the gate's refusal a moment later.
+                let external = Self.referencedExternalFiles(feed: feed, options: resolved)
+                if !external.isEmpty {
+                    let docEnv: XrayJSONObject? = resolved.environment.map { env in
+                        Dictionary(uniqueKeysWithValues: env.map { ($0.key, XrayJSONValue.string($0.value)) })
+                    }
+                    try XrayGeoAssets.check(externalFiles: external, env: docEnv)
+                }
+            }
+            return (unwrapped, resolved)
+        }
+        // A feed that is already a full JSON document launches as one: the
+        // share-link converter drops JSON documents, so routing the feed
+        // through `.shareLinks` here would fail after the top-up above
+        // already ran. A raw link feed never parses as a JSON object, so
+        // this branch only fires on real documents.
+        if Self.tolerantDict(from: unwrapped) != nil {
+            try await start(.json(unwrapped), options: resolved, deadline: deadline)
+            return
         }
         try await start(.shareLinks(unwrapped), options: resolved, deadline: deadline)
     }

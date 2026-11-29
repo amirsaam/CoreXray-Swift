@@ -35,7 +35,10 @@ No secret and no armor header → the text returns as-is.
 // trojan, ss, socks (and base64 blobs of those); drops vmess,
 // hysteria2, wireguard, and raw {"outbounds":[...]} JSON. A feed of
 // only dropped kinds throws "no valid outbound found". Report that
-// as "no supported servers in this subscription", not a crash.
+// as "no supported servers in this subscription", not a crash. A feed
+// that is a full JSON document does not go through this path: hand it
+// to configuration(.json(...)) instead (the one-call variant below
+// routes it there on its own).
 let config = try engine.configuration(.shareLinks(plain))
 
 // Geo top-up when routing references it, then launch:
@@ -54,8 +57,14 @@ if routingNeedsGeo {
 
 Fetch, unwrap, top up geo assets, and launch under a deadline. Every
 call runs fresh and stores nothing. Feeds are capped at the engine's
-16 MiB limit and the fetch at 30 seconds. Anything bigger or slower is
-treated as wrong:
+16 MiB limit, and the fetch plus the geo top-up share one
+`timeoutSeconds` budget enforced by a wall clock, not the request's idle
+timer: a server that drips bytes to defeat idle timeouts still ends in
+about `timeoutSeconds`. The launch then runs under the separate
+`deadline`, so the whole call ends within about `timeoutSeconds` plus
+`deadline`. A feed that parses as a JSON object launches as a full
+document; anything else converts as share links. Anything bigger or
+slower is treated as wrong:
 
 ```swift
 try await session.start(

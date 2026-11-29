@@ -824,4 +824,95 @@ final class HardeningTests: XCTestCase {
         XCTAssertEqual(socks?["settings"]?["auth"], .string("password"))
     }
 
+    // MARK: - Audit R8: overall subscription budget and redaction
+
+    func testSlowDripFeedTimesOutWithinBudget() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DripFeedStub.self]
+        let session = shared.newSession()
+        session.urlSession = URLSession(configuration: config)
+        let start = Date()
+        do {
+            try await session.start(
+                remoteSubscription: DripFeedStub.url, deadline: 30, timeoutSeconds: 2
+            )
+            XCTFail("expected .timedOut")
+        } catch let error as XrayError {
+            guard case .timedOut(let message) = error else {
+                return XCTFail("expected .timedOut, got \(error)")
+            }
+            XCTAssertTrue(message.contains("fetch and geo top-up"), "got: \(message)")
+        }
+        XCTAssertLessThan(
+            Date().timeIntervalSince(start), 15,
+            "the overall budget must bound a dripping feed, not the idle timer"
+        )
+    }
+
+    func testSubscriptionErrorRedactsQueryToken() async throws {
+        let tokenURL = URL(string: "http://127.0.0.1/empty-feed.txt?token=secret-token")!
+        HTTPStub.replies[tokenURL] = HTTPStub.Reply(status: 200, body: Data())
+        defer { HTTPStub.replies[tokenURL] = nil }
+        let session = shared.newSession()
+        session.urlSession = HTTPStub.session()
+        do {
+            try await session.start(
+                remoteSubscription: tokenURL, deadline: 30, timeoutSeconds: 5
+            )
+            XCTFail("expected failure on an empty feed")
+        } catch let error as XrayError {
+            guard case .invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertFalse(message.contains("secret-token"), "error leaks the token: \(message)")
+            XCTAssertFalse(message.contains("token="), "error leaks the query: \(message)")
+        }
+    }
+
+    // MARK: - Audit R11: JSON feeds launch as documents
+
+    func testJSONFeedLaunchesAsDocument() async throws {
+        let doc = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        HTTPStub.replies[HTTPStub.stubFeed] = HTTPStub.Reply(status: 200, body: Data(doc.utf8))
+        defer { HTTPStub.replies[HTTPStub.stubFeed] = nil }
+        let session = shared.newSession()
+        session.urlSession = HTTPStub.session()
+        session.launchOverride = { _ in }
+        defer { session.launchOverride = nil }
+        try await session.start(
+            remoteSubscription: HTTPStub.stubFeed, deadline: 10, timeoutSeconds: 5
+        )
+        XCTAssertNotNil(session.connectedSince)
+        try session.stop()
+    }
+
+}
+
+// A feed that answers headers plus one byte, then hangs forever: the idle
+// timer never fires (bytes keep the request alive in theory), so only an
+// overall budget ends the fetch. Cancellation arrives via stopLoading.
+private final class DripFeedStub: URLProtocol {
+    static let url = URL(string: "http://127.0.0.1/drip-feed.txt")!
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url == url
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data([0x78]))
+    }
+
+    override func stopLoading() {}
 }
