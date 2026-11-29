@@ -57,36 +57,57 @@ public struct XrayConfig: Sendable {
     /// `geosite:`/`geoip:` files are missing fails here the same way it
     /// would fail at `start`, instead of validating green and then
     /// refusing to launch.
+    ///
+    /// The engine check runs against an env-less copy of the document:
+    /// the engine applies document `env` to the process on check and
+    /// never clears it, so sending the full text would contaminate the
+    /// process (and a later launch) with this document's variables. The
+    /// verdict is identical; only the side effect is skipped. The geo
+    /// gate above already ran on the full document, including its env.
     public func validate() throws {
         if let data = json.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(XrayJSONValue.self, from: data),
            case .object(let dict) = decoded {
             try XrayGeoAssets.check(referenced: XrayGeoAssets.referenced(in: dict), env: dict["env"]?.objectValue)
             try XrayGeoAssets.check(externalFiles: XrayGeoAssets.referencedExternalFiles(in: dict), env: dict["env"]?.objectValue)
+            var bare = dict
+            bare["env"] = nil
+            try ConfigCalls.check(json: try EngineTransport.serialize(.object(bare)))
+            return
         }
         try ConfigCalls.check(json: json)
     }
 
     /// Async variant of `validate()`: same geo gate plus the same engine
     /// check, but the lane wait suspends instead of parking a pool thread.
+    /// Like the sync variant it checks an env-less copy (see above).
     internal func validateAsync() async throws {
         if let data = json.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(XrayJSONValue.self, from: data),
            case .object(let dict) = decoded {
             try XrayGeoAssets.check(referenced: XrayGeoAssets.referenced(in: dict), env: dict["env"]?.objectValue)
             try XrayGeoAssets.check(externalFiles: XrayGeoAssets.referencedExternalFiles(in: dict), env: dict["env"]?.objectValue)
+            var bare = dict
+            bare["env"] = nil
+            try await ConfigCalls.checkAsync(json: try EngineTransport.serialize(.object(bare)))
+            return
         }
         try await ConfigCalls.checkAsync(json: json)
     }
 
     /// Checks the document's structure without touching the engine, so
     /// it works while the engine runs. Verifies the text parses to a
-    /// JSON object with only known top-level sections, and that every
-    /// inbound and outbound carries the non-empty `protocol` the engine
-    /// requires. `tag` is intentionally not required: untagged entries
-    /// launch fine (the engine invents an identity), and demanding one
-    /// would reject documents the engine accepts. This is shape, not
-    /// semantics. Unknown protocols and bad addresses still need the
+    /// JSON object, and that every inbound and outbound carries the
+    /// non-empty `protocol` the engine requires. `tag` is intentionally
+    /// not required: untagged entries launch fine (the engine invents an
+    /// identity), and demanding one would reject documents the engine
+    /// accepts. Unknown top-level sections are ignored, exactly like the
+    /// engine ignores them (verified against the bundled core): only
+    /// shape is checked here, never vocabulary. The `reverse` section is
+    /// the one exception: the engine removed the legacy reverse portal
+    /// and rejects the section outright, so this check rejects it too
+    /// instead of green-lighting a document the engine refuses.
+    /// Semantics, unknown protocols and bad addresses still need the
     /// engine's own `validate()`.
     public func validateOffline() throws {
         let decoded: XrayJSONValue
@@ -101,26 +122,17 @@ public struct XrayConfig: Sendable {
         try Self.checkStructure(of: dict)
     }
 
-    /// The top-level sections the engine parses, pinned to the bundled
-    /// libXray's `infra/conf` loader. `reverse` is deliberately absent:
-    /// the engine removed the legacy reverse portal ("migrated to VLESS
-    /// Reverse Proxy") and rejects the section, so offline validation
-    /// rejects it too instead of green-lighting a document the engine
-    /// refuses. Anything else outside this list is a typo the engine
-    /// would reject at launch.
-    private static let knownSections: Set<String> = [
-        "log", "metrics", "stats", "observatory", "dns", "fakedns",
-        "inbounds", "outbounds", "routing", "policy",
-        "transport", "api", "script", "env", "remarks",
-    ]
+    // MARK: - Offline structure gate
 
-    /// Shape-checks a decoded document: known sections only, entry
-    /// arrays where the engine reads arrays, and a non-empty `protocol`
-    /// on every inbound/outbound entry.
+    /// Shape-checks a decoded document: entry arrays where the engine
+    /// reads arrays, and a non-empty `protocol` on every inbound and
+    /// outbound entry. Unknown top-level sections are ignored on purpose
+    /// (see `validateOffline`); `reverse` is rejected because the engine
+    /// errors on it explicitly instead of ignoring it.
     private static func checkStructure(of dict: XrayJSONObject) throws {
-        for key in dict.keys where !knownSections.contains(key) {
+        if dict["reverse"] != nil {
             throw XrayError.invalidInput(
-                "unknown top-level section '\(key)': the engine parses \(knownSections.sorted().joined(separator: ", "))"
+                "the 'reverse' section was removed upstream (migrated to VLESS Reverse Proxy): the engine rejects it, so this document cannot launch as written"
             )
         }
         for section in ["inbounds", "outbounds"] {

@@ -340,8 +340,9 @@ one outbound object, never a full document, which goes through
   The thrown error carries the engine's parser complaint or the gate's
   `.geoAssets` report, which is the cheapest way to reject bad user input.
   It needs the engine stopped. While running, use
-  `validateOffline()`, which checks section names, outbound references, and
-  tag/protocol presence without touching the engine.
+  `validateOffline()`, which checks shape (entry arrays, tag/protocol
+  presence, no `reverse` section) without touching the engine. Unknown
+  top-level sections are ignored, exactly like the engine ignores them.
 - `decodeSubscription` (on `Xray.shared`) unwraps a provider's Age-encrypted
   subscription export: text starting with the Age armor header is decrypted
   with `ageSecret`, and *any other text comes back unchanged*. It does not

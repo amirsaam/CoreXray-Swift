@@ -943,22 +943,53 @@ final class HardeningTests: XCTestCase {
         XCTAssertNil(session.connectedSince)
     }
 
+    // MARK: - Audit R6 (review round 2): validate leaves process env alone
+
+    func testValidateDoesNotApplyDocumentEnv() throws {
+        let marker = "/tmp/validate-probe-\(UUID().uuidString)"
+        let old = getenv("xray.location.asset").map { String(cString: $0) }
+        unsetenv("xray.location.asset")
+        defer {
+            if let old { setenv("xray.location.asset", old, 1) }
+            else { unsetenv("xray.location.asset") }
+        }
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"xray.location.asset":"\#(marker)"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        try XrayConfig(json: doc).validate()
+        XCTAssertNil(
+            getenv("xray.location.asset"),
+            "validate must not apply the document env to the process"
+        )
+    }
     // MARK: - Audit R11: offline section list parity with the engine
 
     func testOfflineSectionListMatchesEngine() throws {
         // Every section validateOffline knows must survive the engine's own
         // check, or the list drifted from the bundled core. Shapes mirror
-        // what the factories emit.
+        // what the factories emit. Unknown keys are ignored by both sides;
+        // `reverse` is rejected by both (see below).
         let doc = """
         {"log":{"loglevel":"warning"},\
         "metrics":{"tag":"m","listen":"127.0.0.1:18081"},"stats":{},\
         "observatory":{"subjectSelector":["proxy"],"probeURL":"https://www.google.com/generate_204","probeInterval":"1m"},\
-        "dns":{},"fakedns":[{"ipPool":"198.18.0.0/16","poolSize":512}],\
+        "burstObservatory":{"pingConfig":{"destination":"https://www.google.com/generate_204","interval":"1m","timeout":"30s"},"subjectSelector":["proxy"]},\
+        "dns":{},"fakedns":[{"ipPool":"198.18.0.0/16","poolSize":512}],"fakeDns":[{"ipPool":"198.18.0.0/16","poolSize":512}],\
         "inbounds":[],"outbounds":[{"tag":"proxy","protocol":"freedom"}],\
         "routing":{"rules":[]},"policy":{"system":{"statsInboundUplink":true}},\
-        "transport":{},"api":{"tag":"api"},"script":{},"env":{},"remarks":"parity"}
+        "transport":{},"api":{"tag":"api"},"script":{},"env":{},"remarks":"parity",\
+        "version":{},"geodata":{}}
         """
         try XrayConfig(json: doc).validate()
+    }
+
+    func testOfflineRejectsReverseSection() throws {
+        // The one exception to unknown-key tolerance: the engine errors on
+        // the removed legacy reverse portal instead of ignoring it.
+        XCTAssertThrowsError(try XrayConfig(json: #"{"reverse":{}}"#).validateOffline()) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("reverse"), "got: \(message)")
+        }
     }
 }
 
