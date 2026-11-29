@@ -277,7 +277,18 @@ public final class XraySession: @unchecked Sendable {
         }
         if let tun = options.tun {
             var inbounds = dict["inbounds"]?.arrayValue ?? []
-            inbounds.append(.object(tun.wireObject))
+            let replacement = XrayJSONValue.object(tun.wireObject)
+            // Idempotent: re-applying the same options must not duplicate
+            // the inbound. Replace the entry with the same tag when present.
+            if let index = inbounds.firstIndex(where: {
+                guard case .object(let entry) = $0 else { return false }
+                return entry["tag"]?.stringValue == tun.tag
+                    && entry["protocol"]?.stringValue == "tun"
+            }) {
+                inbounds[index] = replacement
+            } else {
+                inbounds.append(replacement)
+            }
             dict["inbounds"] = .array(inbounds)
             tun.applyEnvironment(to: &dict)
         }
@@ -1441,13 +1452,27 @@ public final class XraySession: @unchecked Sendable {
     }
 
     /// Guards one SOCKS inbound object with a username + password. An
-    /// inbound that already carries `users` or `auth` throws instead of
+    /// inbound that already carries `users` or a `password` auth throws instead of
     /// being silently replaced: overwriting the document's own guard
     /// would lock out whoever those credentials belong to, and the
-    /// caller must resolve the conflict deliberately.
+    /// caller must resolve the conflict deliberately. The assembly's own
+    /// `auth: "noauth"` marker (written when the entry has no credentials
+    /// of its own) counts as unguarded. Re-guarding with the identical
+    /// pair is a no-op so re-applying options stays idempotent.
     private static func guardSocksInbound(_ inbound: inout XrayJSONObject, using credentials: XrayCredentials) throws {
         let settings = inbound["settings"]?.objectValue ?? [:]
-        if settings["users"] != nil || settings["auth"] != nil {
+        if let users = settings["users"]?.arrayValue,
+           users.count == 1,
+           case .object(let entry) = users[0],
+           entry["user"]?.stringValue == credentials.username,
+           entry["pass"]?.stringValue == credentials.password,
+           settings["auth"]?.stringValue == "password" {
+            return
+        }
+        let authText = settings["auth"]?.stringValue
+        let hasUsers = settings["users"] != nil
+        let isNoauthMarker = authText == "noauth" && !hasUsers
+        if (settings["users"] != nil || settings["auth"] != nil) && !isNoauthMarker {
             throw XrayError.invalidInput(
                 "a SOCKS inbound already carries its own auth: drop XraySessionOptions.credentials or the document's own guard"
             )

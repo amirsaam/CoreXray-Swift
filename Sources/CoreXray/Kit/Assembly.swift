@@ -285,17 +285,33 @@ public struct XrayAssembly {
         return try session.build(pipelineSource, options: XraySessionOptions(
             sniffing: sniffing,
             transform: { dict in
-                // Append only. Conversion emits no inbounds.
+                // Upsert by tag. Conversion emits no inbounds, so the
+                // first assemble appends; a second pass over an already
+                // assembled document replaces instead of duplicating.
                 // The TUN entry (if any) is already here. Never replace it.
                 var inbounds = dict["inbounds"]?.arrayValue ?? []
+                func upsert(_ wire: XrayJSONObject) {
+                    guard case .string(let tag) = wire["tag"] else {
+                        inbounds.append(.object(wire))
+                        return
+                    }
+                    if let index = inbounds.firstIndex(where: {
+                        guard case .object(let entry) = $0 else { return false }
+                        return entry["tag"]?.stringValue == tag
+                    }) {
+                        inbounds[index] = .object(wire)
+                    } else {
+                        inbounds.append(.object(wire))
+                    }
+                }
                 if let socks {
-                    inbounds.append(.object(socks.wireObject))
+                    upsert(socks.wireObject)
                 }
                 if let http {
-                    inbounds.append(.object(http.wireObject))
+                    upsert(http.wireObject)
                 }
                 if let dnsRelay {
-                    inbounds.append(.object(dnsRelay.wireObject))
+                    upsert(dnsRelay.wireObject)
                 }
                 if !inbounds.isEmpty {
                     dict["inbounds"] = .array(inbounds)

@@ -772,4 +772,56 @@ final class HardeningTests: XCTestCase {
         let keptTags = keptObject["inbounds"]?.arrayValue?.compactMap { $0["tag"]?.stringValue } ?? []
         XCTAssertTrue(keptTags.contains("dns-in"), "the relay ships by default, got: \(keptTags)")
     }
+
+    // MARK: - Audit R1: re-applying options is idempotent
+
+    func testBuildIsIdempotentOverAllOptionKinds() throws {
+        let tun = try shared.tun(fileDescriptor: 7)
+        let options = shared.options(
+            sniffing: shared.sniffing(),
+            routing: shared.routing(final: .direct),
+            credentials: shared.credentials(username: "u", password: "p"),
+            tun: tun,
+            environment: ["xray.location.asset": "/tmp"],
+            geoCheck: false,
+            dns: shared.dns(hosts: ["example.com": "1.2.3.4"]),
+            log: shared.log(level: .warning),
+            metricsPort: 18081
+        )
+        let session = shared.newSession()
+        let first = try session.build(.json(minimalJSON), options: options)
+        let second = try session.build(.json(first.json), options: options)
+        XCTAssertEqual(first.json, second.json, "re-applying the same options must not change the document")
+        let object = try decoded(second.json)
+        let tuns = object["inbounds"]?.arrayValue?.filter { $0["protocol"] == .string("tun") } ?? []
+        XCTAssertEqual(tuns.count, 1, "exactly one TUN inbound after two builds")
+    }
+
+    // MARK: - Audit R2: assembly credentials guard the assembly's own entry
+
+    func testAssemblyCredentialsGuardOwnSocksEntry() throws {
+        let outbound = #"{"protocol":"freedom","tag":"proxy"}"#
+        var assembly = shared.assembler(.outboundJson(outbound))
+        assembly.socks = try shared.socksEntry(port: 10808)
+        assembly.credentials = shared.credentials(username: "u", password: "p")
+        let config = try assembly.assemble()
+        let socks = try decoded(config.json)["inbounds"]?.arrayValue?.first {
+            $0["protocol"] == .string("socks")
+        }
+        XCTAssertEqual(socks?["settings"]?["auth"], .string("password"))
+        XCTAssertEqual(socks?["settings"]?["users"]?.arrayValue?.first?["user"], .string("u"))
+    }
+
+    func testProxyConfigurationWithCredentialsSucceeds() throws {
+        let outbound = #"{"protocol":"freedom","tag":"proxy"}"#
+        let config = try shared.proxyConfiguration(
+            .outboundJson(outbound),
+            credentials: shared.credentials(username: "u", password: "p")
+        )
+        let socks = try decoded(config.json)["inbounds"]?.arrayValue?.first {
+            $0["protocol"] == .string("socks")
+        }
+        XCTAssertEqual(socks?["settings"]?["auth"], .string("password"))
+    }
+
 }
