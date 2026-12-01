@@ -3,14 +3,14 @@ import XCTest
 
 // Lifecycle: deadline cleanup, epochs, log adoption, pure build, stale
 // fd clearing, superseded launches, restarts, deadline paths.
-final class LifecycleFixTests: XCTestCase {
+final class LifecycleTests: XCTestCase {
     private var tempDir: URL!
     private let minimalJSON = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
 
     override func setUp() {
         super.setUp()
         tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("CoreXrayLifecycleFixTests")
+            .appendingPathComponent("CoreXrayLifecycleTests")
             .appendingPathComponent(UUID().uuidString)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     }
