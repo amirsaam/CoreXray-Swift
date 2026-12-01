@@ -36,6 +36,7 @@ itself.
 ```swift
 import NetworkExtension
 import CoreXray
+import Foundation   // String(cString:), errno for the fd check below
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var session = Xray.shared.newSession()
@@ -47,49 +48,73 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // which routing, where geo lives.
         let plan = try TunnelPlan.load()   // your Codable in the group container
 
-        // 1. Interface settings. The subnet here and the tun gateway in
-        //    step 3 must agree, or packets route nowhere.
+        // 1. Interface settings. Both families get the default route: an
+        //    IPv4-only tunnel leaves IPv6 traffic outside it.
         let settings = NEPacketTunnelNetworkSettings(
             tunnelRemoteAddress: "127.0.0.1")
         let v4 = NEIPv4Settings(
             addresses: ["198.18.0.2"], subnetMasks: ["255.255.0.0"])
-        v4.includedRoutes = [NEIPv4Route.default()]   // default route: all apps
+        v4.includedRoutes = [NEIPv4Route.default()]   // default route: all IPv4 apps
         settings.ipv4Settings = v4
-        settings.dnsSettings = NEDNSSettings(servers: ["198.18.0.1"])
+        let v6 = NEIPv6Settings(addresses: ["fc00::2"], networkPrefixLengths: [7])
+        v6.includedRoutes = [NEIPv6Route.default()]   // default route: all IPv6 apps
+        settings.ipv6Settings = v6
+        let dns = NEDNSSettings(servers: ["198.18.0.1"])
+        dns.matchDomains = [""]            // tunnel-wide DNS: every lookup goes through the tunnel
+        dns.matchDomainsNoSearch = true    // ...without appending search domains first
+        settings.dnsSettings = dns
         try await setTunnelNetworkSettings(settings)
 
         // 2. The descriptor handoff. One guarded read off the packet flow.
         //    private key-value access is the only route (no public API
         //    exposes it); re-verify every iOS release. Throws .invalidInput
-        //    instead of an Obj-C exception when a key renames.
+        //    instead of an Obj-C exception when a key renames. Callers that
+        //    must avoid private API entirely can bridge packets instead:
+        //    pump packetFlow.readPackets and writePackets through one end
+        //    of a socketpair and hand the engine the other end.
         let fd = try Xray.shared.providerFileDescriptor(from: packetFlow)
+        guard isUsablePacketTunnelFD(fd) else {
+            throw TunnelError.misconfigured(["packet-tunnel descriptor failed validation"])
+        }
 
-        // 3. Assemble around the fd. No local entries in TUN mode. Packets
-        //    arrive on the fd, SOCKS/HTTP entries would be dead listeners.
-        var a = Xray.shared.assembler(.shareLinks(plan.serverLink))
-        a.socks = nil
-        a.dnsRelay = nil
-        a.tun = try Xray.shared.tun(
-            gateway: ["198.18.0.1/15"],
-            autoSystemRoutingTable: ["0.0.0.0/0"],  // also implies the
-            fileDescriptor: fd                      // self-route protection
+        // 3. The document: prefer one the app assembled and stored in the
+        //    group container. Conversion costs an engine round trip, and the
+        //    provider has a time budget and a 50 MiB ceiling. Assemble here
+        //    only when the plan carries a bare link instead of a document.
+        let tun = try Xray.shared.tun(
+            gateway: ["198.18.0.1/15"],       // documents the tunnel subnet; the engine does not use it for interface setup on iOS (NetworkExtension owns addresses and routes)
+            autoSystemRoutingTable: ["0.0.0.0/0"],  // kept so autoOutboundsInterface stays "auto": Xray's own sockets bind outside the tunnel
+            fileDescriptor: fd                // handed off; engine reads the fd itself
         )
-        a.routing = Xray.shared.routing(final: .proxy)
-        a.log = Xray.shared.log(level: .warning, error: plan.errorLog.path)
-        a.metricsPort = 24242
-        let config = try a.assemble()
+        let config: XrayConfig
+        if let prebuilt = plan.prebuiltConfig {
+            config = try Xray.shared.configuration(.json(prebuilt))
+        } else {
+            var a = Xray.shared.assembler(.shareLinks(plan.serverLink))
+            a.socks = nil
+            a.dnsRelay = nil
+            a.tun = tun
+            a.routing = Xray.shared.routing(final: .proxy)
+            a.log = Xray.shared.log(level: .warning, error: plan.errorLog.path)
+            a.metricsPort = 24242
+            config = try a.assemble()
+        }
 
         // 4. Preflight as values: missing descriptor and non-loopback
         //    listens become checklist items, not crashes.
         let opts = Xray.shared.options(
-            tun: a.tun, metricsPort: 24242,
-            environment: ["xray.location.asset": plan.geoDir.path]
+            tun: tun,
+            environment: ["xray.location.asset": plan.geoDir.path],
+            metricsPort: 24242
         )
         let issues = try session.preflightIssues(.json(config.json), options: opts)
         guard issues.isEmpty else { throw TunnelError.misconfigured(issues) }
 
         // 5. Launch under a deadline. The provider has a time budget and
         //    the sync starts have no bound. They do not belong here.
+        //    The deadline covers this call (including its internal build),
+        //    not the assembly and preflight above: keep those off the
+        //    hot path by preferring the prebuilt document in step 3.
         try await session.start(config, options: opts, deadline: 20)
 
         // 6. Counters and stall detection, after launch. Publish to the app
@@ -104,9 +129,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason) async {
         watchdog?.stop(); watchdog = nil
         monitor = nil
-        // Safe when idle. Log tail survives for the app's report screen.
-        try? session.stop()
+        // Stop does not wait for a launch still in flight, so a wedged
+        // bridge hangs it the same way it hangs everything else. The
+        // async form only avoids blocking this task while the stop waits
+        // its turn on the lane; detect wedges with health(), recover with
+        // a fresh provider process.
+        try? await session.stopAsync()
     }
+}
+
+/// Optional descriptor hardening from step 2: open, read-write, and
+/// naming a utun interface. (UTUN_OPT_IFNAME and SYSPROTO_CONTROL are
+/// absent from the iOS Swift headers; values 2 and 2 come from Darwin's
+/// net/if_utun.h and sys/sys_domain.h.)
+private func isUsablePacketTunnelFD(_ fd: Int32) -> Bool {
+    guard fcntl(fd, F_GETFD) != -1 || errno != EBADF else { return false }
+    guard fcntl(fd, F_GETFL) & O_ACCMODE == O_RDWR else { return false }
+    var name = [CChar](repeating: 0, count: 17)
+    var len = socklen_t(name.count)
+    guard getsockopt(fd, 2, 2, &name, &len) == 0 else { return false }  // SYSPROTO_CONTROL, UTUN_OPT_IFNAME
+    return String(cString: name).hasPrefix("utun")
 }
 ```
 
@@ -201,8 +243,9 @@ let dir = try await Xray.shared.ensureAssets(
 // applied into the engine's process at start, so this one key wires the
 // whole lookup chain: engine → env → .dat files.
 let opts = Xray.shared.options(
-    tun: a.tun, metricsPort: 24242,
-    environment: ["xray.location.asset": dir.path]
+    tun: a.tun,
+    environment: ["xray.location.asset": dir.path],
+    metricsPort: 24242
 )
 try await session.start(config, options: opts, deadline: 20)
 ```
@@ -232,16 +275,22 @@ Four rules that make it correct:
 
 ## Step 3. The app side
 
+Install the tunnel, then start and stop it. Point the manager at an
+explicit protocol object and leave `enforceRoutes` off: with it on,
+tunnel rules take precedence over local routes and the provider's own
+outbound traffic can loop back into the tunnel (connected, no
+traffic). Do not combine it with `includeAllNetworks` without
+understanding that precedence.
+
 ```swift
 // Install once (Settings → VPN prompts the user), then start/stop:
 let manager = NETunnelProviderManager()
 try await manager.loadFromPreferences()
-manager.providerProtocol = {
-    let p = NETunnelProviderProtocol()
-    p.providerBundleIdentifier = "com.yourapp.Tunnel"
-    p.serverAddress = "VPN"   // cosmetic
-    return p
-}()
+let proto = NETunnelProviderProtocol()
+proto.providerBundleIdentifier = "com.yourapp.Tunnel"
+proto.serverAddress = "VPN"   // cosmetic
+proto.enforceRoutes = false   // the default; see above
+manager.protocolConfiguration = proto
 manager.isEnabled = true
 try await manager.saveToPreferences()
 try manager.connection.startVPNTunnel()
@@ -254,4 +303,7 @@ try manager.connection.startVPNTunnel()
 
 `setTunnelNetworkSettings` before launch, `deadline:` on every start,
 `preflightIssues` before every launch, `watchdog` after every launch.
-Reconnect logic is in `09-stay-connected.md`.
+Reconnect logic is in `09-stay-connected.md`. Repeated in-process
+rebuilds accumulate the engine's global dialer state: after many
+reconnects without a process restart, watch headroom the same way as
+for leaks, and bounce the tunnel for a fresh process if it slides.

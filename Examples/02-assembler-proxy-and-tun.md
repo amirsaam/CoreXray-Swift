@@ -86,9 +86,9 @@ var a = engine.assembler(.shareLinks(winnerLink))
 a.socks = nil
 a.dnsRelay = nil
 a.tun = try engine.tun(
-    gateway: ["198.18.0.1/15"],    // must match the provider's tunnel subnet
-    autoSystemRoutingTable: ["0.0.0.0/0"],  // default route through the tunnel
-    fileDescriptor: fd             // handed off; engine reads the fd itself
+    gateway: ["198.18.0.1/15"],       // documents the tunnel subnet; on iOS the engine does not use it for interface setup (NetworkExtension owns addresses and routes)
+    autoSystemRoutingTable: ["0.0.0.0/0"],  // kept so autoOutboundsInterface stays "auto": Xray's own sockets bind outside the tunnel
+    fileDescriptor: fd                // handed off; engine reads the fd itself
 )
 a.routing = engine.routing(final: .proxy)
 a.metricsPort = 24242
@@ -97,8 +97,9 @@ let config = try a.assemble()
 // Provider gate as values, not crashes: descriptor present, inbounds on
 // loopback only. Fix the reported issues instead of catching a throw.
 let opts = engine.options(
-    tun: a.tun, metricsPort: 24242,
-    environment: ["xray.location.asset": geoDir.path]
+    tun: a.tun,
+    environment: ["xray.location.asset": geoDir.path],
+    metricsPort: 24242
 )
 let issues = try session.preflightIssues(.json(config.json), options: opts)
 guard issues.isEmpty else { throw ProviderError.misconfigured(issues) }

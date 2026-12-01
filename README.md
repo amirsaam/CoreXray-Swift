@@ -164,7 +164,8 @@ Six facts explain nearly every behavior below.
 4. **Environment travels in the document.** The engine applies the
    document's `env` map into its own process environment at launch. It carries `xray.location.asset` (geo directory),
    `xray.tun.fd` (TUN descriptor), and similar engine settings. Launching a descriptor-less TUN document clears stale `xray.tun.fd`
-   from the process: the engine never unsets what a previous launch set.
+   from the process and writes an explicitly empty value into the launched document's `env`, which overwrites
+   the copy the engine cached: the engine never unsets what a previous launch set.
 5. **Geo data is lazy and external.** The engine resolves `geosite:` /
    `geoip:` at traffic time from `.dat` files found via `env` and
    reports no error for missing files until then. Missing files cause dead routing with no error to catch:
@@ -227,8 +228,8 @@ is the `.proxy` destination), verbatim
 sections (`dns`, `fakeDNS`, `log`, `routing`, `observatory` when set, metrics
 when `metricsPort` is set, `env` merged from `environment`, SOCKS guards
 from `credentials` when set) are written, the
-tun inbound is appended when `tun` is set (with `xray.tun.fd` merged into
-`env` when it carries a descriptor), entries are appended, standards
+tun inbound replaces any same-tag tun inbound when `tun` is set (with `xray.tun.fd` merged into
+`env` when it carries a descriptor), entries are upserted by tag, standards
 (`.direct` / `.block` /
 `.dns`) are appended when routing references them but the document lacks them,
 and `patch` runs last. Then the geo asset check runs (see
@@ -259,7 +260,7 @@ Three guarantees hold for every assembly:
 (default: a `dokodemo-door` on `127.0.0.1:10810` relaying to `1.1.1.1:53`
 over UDP, feeding the `dns-out` outbound) open the local entry points; set
 any to nil to drop it. Proxy mode is entries on the loopback interface; TUN
-mode sets `tun` to an `XrayTunEntry`, which appends a `tun`
+mode sets `tun` to an `XrayTunEntry`, which upserts a `tun`
 inbound (tagged `"tunIn"` by default) for device-wide capture. Both can
 coexist. Each entry carries its own `auth` (`XrayCredentials`, nil means
 open); `XraySessionOptions.credentials` guards every SOCKS inbound at once and leaves the tun inbound
