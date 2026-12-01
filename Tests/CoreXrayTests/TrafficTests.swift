@@ -2,7 +2,8 @@ import Darwin
 import XCTest
 @testable import CoreXray
 
-// Metrics over HTTP: sections, parsing, deltas, bind checks.
+// Metrics over HTTP: sections, parsing, deltas, bind checks, factory
+// guards, saturation math, one-sided counters.
 
 // Stall counter for watchdog tests: the onStall closure is Sendable and
 // cannot capture a var directly.
@@ -15,6 +16,9 @@ private final class StallCounter: @unchecked Sendable {
 
 final class TrafficTests: XCTestCase {
     private let minimalOutbounds = #"{"outbounds":[{"protocol":"freedom","tag":"direct"}]}"#
+    private let minimalJSON = """
+    {"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+    """
 
     private func buildMetricsConfig(port: Int, baseJSON: String? = nil) throws -> XrayConfig {
         try XraySession().build(
@@ -453,5 +457,161 @@ final class TrafficTests: XCTestCase {
         // Baseline is gone too; the next snapshot starts over.
         usage.advance(usageSnapshot(up: 100, down: 100))
         XCTAssertEqual(usage.usedUp, 0)
+    }
+
+    // MARK: - Metrics and monitor guards
+
+    func testMetricsPortCollisionThrowsAtBuild() throws {
+        // Metrics on 1080 collides with socks-in; must fail before launch.
+        let options = Xray.shared.options(metricsPort: 1080)
+        XCTAssertThrowsError(
+            try Xray.shared.newSession().build(.json(minimalJSON), options: options)
+        ) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("collides"), "got: \(message)")
+        }
+    }
+
+    func testObservatoryRejectsBadInput() {
+        XCTAssertThrowsError(try Xray.shared.observatory(subjectSelector: []))
+        XCTAssertThrowsError(
+            try Xray.shared.observatory(subjectSelector: ["proxy"], probeURL: "gopher://example.com")
+        )
+        XCTAssertThrowsError(
+            try Xray.shared.observatory(subjectSelector: ["proxy"], probeInterval: "soon")
+        )
+        XCTAssertNoThrow(try Xray.shared.observatory(subjectSelector: ["proxy"]))
+    }
+
+    func testWatchdogRejectsNonPositiveCadence() throws {
+        let port = try Xray.shared.findAvailablePorts()[0]
+        XCTAssertThrowsError(
+            try Xray.shared.trafficWatchdog(port: port, interval: 0, onStall: {})
+        )
+        XCTAssertThrowsError(
+            try Xray.shared.trafficWatchdog(port: port, stalledAfter: 0, onStall: {})
+        )
+    }
+
+    func testTrafficMonitorRejectsBadInput() {
+        XCTAssertThrowsError(try Xray.shared.trafficMonitor(port: 10085, host: ""))
+        XCTAssertThrowsError(try Xray.shared.trafficMonitor(port: 10085, timeoutSeconds: 0))
+    }
+
+    func testTrafficMonitorBracketsIPv6() async throws {
+        // Free port on ::1 refuses: failure must be `.bridgeFailed`, proving
+        // the URL formed.
+        let port = try Xray.shared.findAvailablePorts()[0]
+        let monitor = try Xray.shared.trafficMonitor(port: port, host: "::1", timeoutSeconds: 2)
+        do {
+            _ = try await monitor.snapshot()
+        } catch let error as XrayError {
+            guard case .bridgeFailed = error else {
+                return XCTFail("expected .bridgeFailed, got \(error)")
+            }
+            return
+        }
+        // Nothing listening is expected here.
+    }
+
+    func testWatchdogRejectsEmptyHostAndHostPort() {
+        XCTAssertThrowsError(
+            try Xray.shared.trafficWatchdog(port: 24242, host: "", onStall: {})
+        )
+        XCTAssertThrowsError(
+            try Xray.shared.trafficWatchdog(port: 24242, host: "example.com:8080", onStall: {})
+        )
+    }
+
+    func testSnapshotRejectsHostPortShape() async throws {
+        // Factory and monitor both refuse it, so hand-built monitors fail fast.
+        let monitor = XrayTrafficMonitor(port: 24242, host: "example.com:8080")
+        do {
+            _ = try await monitor.snapshot()
+            XCTFail("expected a throw")
+        } catch let error as XrayError {
+            guard case .invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("includes a port"), "got: \(message)")
+        } catch {
+            XCTFail("expected XrayError, got \(error)")
+        }
+    }
+
+    func testMonitorFactoryRejectsHostPort() {
+        XCTAssertThrowsError(try Xray.shared.trafficMonitor(port: 8080, host: "127.0.0.1:9090")) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("port"), "got: \(message)")
+        }
+    }
+
+    // MARK: - Telemetry math
+
+    func testCounterSumsSaturateInsteadOfTrapping() {
+        let snapshot = XrayTrafficSnapshot(
+            inbound: [
+                "a": XrayTrafficCounter(up: .max, down: 0),
+                "b": XrayTrafficCounter(up: 1, down: 0),
+            ],
+            outbound: ["c": XrayTrafficCounter(up: .max, down: .max)]
+        )
+        // Saturating totals: no wrap, no trap, no false restart.
+        XCTAssertEqual(snapshot.totalUp, Int64.max)
+        XCTAssertEqual(snapshot.totalDown, Int64.max)
+        XCTAssertEqual(snapshot.uplink, Int64.max)
+    }
+
+    func testRestartedCountersCountAsNew() {
+        let earlier = XrayTrafficCounter(up: 100, down: 100)
+        let later = XrayTrafficCounter(up: 5, down: 7)
+        let delta = later.delta(since: earlier)
+        XCTAssertEqual(delta.up, 5)
+        XCTAssertEqual(delta.down, 7)
+    }
+
+    func testRemovedTagsAppearInDeltas() {
+        let earlier = XrayTrafficSnapshot(inbound: ["gone": XrayTrafficCounter(up: 10, down: 4)])
+        let later = XrayTrafficSnapshot()
+        let delta = later.delta(since: earlier)
+        XCTAssertNotNil(delta.inbound["gone"], "dropped tags must still appear in the delta")
+        XCTAssertEqual(delta.inbound["gone"]?.up, 0)
+    }
+
+    func testCorruptCounterClampsInsteadOfFailingSnapshot() throws {
+        let body = """
+        {"stats":{"inbound":{"good":{"uplink":10,"downlink":20}},"outbound":{"broken":{"uplink":99999999999999999999,"downlink":5}}}}
+        """
+        let snapshot = try XrayTrafficMonitor.decodeSnapshot(from: Data(body.utf8))
+        XCTAssertEqual(snapshot.inbound["good"]?.up, 10)
+        XCTAssertEqual(snapshot.outbound["broken"]?.up, 0)
+        XCTAssertEqual(snapshot.outbound["broken"]?.down, 5)
+    }
+
+    // MARK: - One-sided traffic counters
+
+    func testUplinkCountsOutboundSideOnly() {
+        let first = XrayTrafficSnapshot(
+            inbound: ["tun-in": XrayTrafficCounter(up: 100, down: 200)],
+            outbound: ["proxy": XrayTrafficCounter(up: 60, down: 140)]
+        )
+        // Totals double-count both sides of the same bytes.
+        XCTAssertEqual(first.totalUp, 160)
+        XCTAssertEqual(first.totalDown, 340)
+        // One-sided counters read the outbound side only.
+        XCTAssertEqual(first.uplink, 60)
+        XCTAssertEqual(first.downlink, 140)
+        let later = XrayTrafficSnapshot(
+            inbound: ["tun-in": XrayTrafficCounter(up: 150, down: 260)],
+            outbound: ["proxy": XrayTrafficCounter(up: 160, down: 240)]
+        )
+        let delta = later.delta(since: first)
+        XCTAssertEqual(delta.totalUp, 150)
+        XCTAssertEqual(delta.uplink, 100)
+        XCTAssertEqual(delta.downlink, 100)
     }
 }

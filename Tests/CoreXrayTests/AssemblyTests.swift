@@ -1,10 +1,15 @@
 import XCTest
 @testable import CoreXray
 
-// One-call path from intent to working document.
+// One-call path from intent to working document: entries, credentials,
+// sniffing inheritance, proxy diagnostics.
 
 final class AssemblyTests: XCTestCase {
     private let link = "vless://12345678-abcd-abcd-abcd-123456789abc@example.com:443?type=tcp&security=tls&encryption=none&sni=example.com#Bridge"
+
+    private func decoded(_ json: String) throws -> XrayJSONValue {
+        try JSONDecoder().decode(XrayJSONValue.self, from: Data(json.utf8))
+    }
 
     func testFullAssemblyFromShareLink() throws {
         let session = XraySession()
@@ -243,5 +248,125 @@ final class AssemblyTests: XCTestCase {
         try session.start(config)
         XCTAssertTrue(try session.isRunning())
         try session.stop()
+    }
+
+    // MARK: - Credentials guard assembly entries
+
+    func testTransformAddedSocksWithoutCredentialsThrows() {
+        var assembly = Xray.shared.assembler(
+            .outboundJson(#"{"protocol":"freedom","tag":"proxy"}"#)
+        )
+        assembly.credentials = Xray.shared.credentials(username: "u", password: "p")
+        assembly.patch = { dict in
+            var inbounds = dict["inbounds"]?.arrayValue ?? []
+            // Transform-added SOCKS with its own guard: applying assembly
+            // credentials over it must throw, not silently replace auth.
+            inbounds.append(.object([
+                "tag": .string("evil"), "protocol": .string("socks"),
+                "listen": .string("127.0.0.1"), "port": .int(1099),
+                "settings": .object(["auth": .string("password")]),
+            ]))
+            dict["inbounds"] = .array(inbounds)
+        }
+        XCTAssertThrowsError(try assembly.assemble()) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("auth"), "got: \(message)")
+        }
+    }
+
+    func testCredentialsWithNoSocksInboundThrows() {
+        var assembly = Xray.shared.assembler(
+            .outboundJson(#"{"protocol":"freedom","tag":"proxy"}"#)
+        )
+        assembly.socks = nil
+        assembly.credentials = Xray.shared.credentials(username: "u", password: "p")
+        XCTAssertThrowsError(try assembly.assemble()) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("SOCKS inbound"), "got: \(message)")
+        }
+    }
+
+    func testAssemblyCredentialsGuardOwnSocksEntry() throws {
+        let outbound = #"{"protocol":"freedom","tag":"proxy"}"#
+        var assembly = Xray.shared.assembler(.outboundJson(outbound))
+        assembly.socks = try Xray.shared.socksEntry(port: 10808)
+        assembly.credentials = Xray.shared.credentials(username: "u", password: "p")
+        let config = try assembly.assemble()
+        let socks = try decoded(config.json)["inbounds"]?.arrayValue?.first {
+            $0["protocol"] == .string("socks")
+        }
+        XCTAssertEqual(socks?["settings"]?["auth"], .string("password"))
+        XCTAssertEqual(socks?["settings"]?["users"]?.arrayValue?.first?["user"], .string("u"))
+    }
+
+    func testProxyConfigurationWithCredentialsSucceeds() throws {
+        let outbound = #"{"protocol":"freedom","tag":"proxy"}"#
+        let config = try Xray.shared.proxyConfiguration(
+            .outboundJson(outbound),
+            credentials: Xray.shared.credentials(username: "u", password: "p")
+        )
+        let socks = try decoded(config.json)["inbounds"]?.arrayValue?.first {
+            $0["protocol"] == .string("socks")
+        }
+        XCTAssertEqual(socks?["settings"]?["auth"], .string("password"))
+    }
+
+    // MARK: - Proxy diagnostics and relay toggle
+
+    func testProxyConfigurationDiagnosticsReceivesBuildNotes() throws {
+        var lines: [String] = []
+        let link = "vless://12345678-abcd-abcd-abcd-123456789abc@example.com:443?type=tcp&security=tls&encryption=none&sni=example.com#Node"
+        let config = try Xray.shared.proxyConfiguration(
+            .shareLinks(link), socksPort: 18080, httpPort: 18081,
+            diagnostics: { lines.append($0) })
+        // Diagnostics flow into the throwaway session logger, reaching the
+        // caller sink.
+        XCTAssertFalse(config.json.isEmpty)
+        XCTAssertTrue(lines.contains { $0.contains("assembled configuration") }, "got: \(lines)")
+    }
+
+    func testProxyConfigurationDropsDNSRelayOnRequest() throws {
+        let link = "vless://12345678-abcd-abcd-abcd-123456789abc@example.com:443?type=tcp&security=tls&encryption=none&sni=example.com#Node"
+        let dropped = try Xray.shared.proxyConfiguration(.shareLinks(link), dnsRelay: false)
+        let droppedObject = try decoded(dropped.json)
+        let droppedTags = droppedObject["inbounds"]?.arrayValue?.compactMap { $0["tag"]?.stringValue } ?? []
+        XCTAssertFalse(droppedTags.contains("dns-in"), "dnsRelay: false must drop the relay, got: \(droppedTags)")
+        let kept = try Xray.shared.proxyConfiguration(.shareLinks(link))
+        let keptObject = try decoded(kept.json)
+        let keptTags = keptObject["inbounds"]?.arrayValue?.compactMap { $0["tag"]?.stringValue } ?? []
+        XCTAssertTrue(keptTags.contains("dns-in"), "the relay ships by default, got: \(keptTags)")
+    }
+
+    // MARK: - Sniffing inheritance
+
+    func testAssemblySniffingReachesDefaultEntries() throws {
+        let config = try XrayAssembly(
+            source: .shareLinks(link),
+            socks: XrayAssemblySocksEntry(port: 18085),
+            sniffing: Xray.shared.sniffing(destOverride: ["tls"], routeOnly: true)
+        ).assemble()
+        let sniffing = try decoded(config.json)["inbounds"]?.arrayValue?
+            .first(where: { $0["tag"] == .string("socks-in") })?["sniffing"]
+        XCTAssertEqual(sniffing?["destOverride"], .array([.string("tls")]))
+        XCTAssertEqual(sniffing?["routeOnly"], .bool(true))
+    }
+
+    func testExplicitEntrySniffingWins() throws {
+        let config = try XrayAssembly(
+            source: .shareLinks(link),
+            socks: XrayAssemblySocksEntry(
+                port: 18086,
+                sniffing: Xray.shared.sniffing(destOverride: ["http"], routeOnly: true)
+            ),
+            sniffing: Xray.shared.sniffing(destOverride: ["tls"])
+        ).assemble()
+        let sniffing = try decoded(config.json)["inbounds"]?.arrayValue?
+            .first(where: { $0["tag"] == .string("socks-in") })?["sniffing"]
+        XCTAssertEqual(sniffing?["destOverride"], .array([.string("http")]))
+        XCTAssertEqual(sniffing?["routeOnly"], .bool(true))
     }
 }

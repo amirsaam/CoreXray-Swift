@@ -1,8 +1,8 @@
 import XCTest
 @testable import CoreXray
 
-// Lifecycle fixes: deadline cleanup, epochs, log adoption, pure build,
-// stale fd clearing, superseded launches, feed rejection.
+// Lifecycle: deadline cleanup, epochs, log adoption, pure build, stale
+// fd clearing, superseded launches, restarts, deadline paths.
 final class LifecycleFixTests: XCTestCase {
     private var tempDir: URL!
     private let minimalJSON = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
@@ -36,7 +36,7 @@ final class LifecycleFixTests: XCTestCase {
         XCTFail(message)
     }
 
-    // MARK: - C1: the timeout stops its orphan
+    // MARK: - Timeout stops its orphan
 
     func testTimeoutCompensationStopsOrphan() async throws {
         let session = Xray.shared.newSession()
@@ -62,7 +62,7 @@ final class LifecycleFixTests: XCTestCase {
         XCTAssertFalse(try session.isRunning())
     }
 
-    // MARK: - C2: every start bumps the epoch
+    // MARK: - Every start bumps the epoch
 
     func testStaleTimeoutCannotKillFreshStart() async throws {
         let session = Xray.shared.newSession()
@@ -93,7 +93,7 @@ final class LifecycleFixTests: XCTestCase {
         try session.stop()
     }
 
-    // MARK: - C3: log paths adopted at launch success
+    // MARK: - Log paths adopted at launch
 
     func testAsyncStartAdoptsLogPaths() async throws {
         let logFile = tempDir.appendingPathComponent("async-error.log")
@@ -152,7 +152,7 @@ final class LifecycleFixTests: XCTestCase {
         try session.stop()
     }
 
-    // MARK: - C4: build is pure, launch clears the stale fd
+    // MARK: - Build purity and stale descriptor clearing
 
     func testBuildLeavesProcessEnvironmentAlone() throws {
         setenv("xray.tun.fd", "999", 1)
@@ -205,7 +205,7 @@ final class LifecycleFixTests: XCTestCase {
         )
     }
 
-    // MARK: - H1: superseded launches stamp nothing
+    // MARK: - Superseded launches stamp nothing
 
     func testLateSuccessAfterStopDoesNotStamp() async throws {
         let session = Xray.shared.newSession()
@@ -222,7 +222,7 @@ final class LifecycleFixTests: XCTestCase {
         XCTAssertFalse(try session.isRunning())
     }
 
-    // MARK: - H2: the deadline bounds the wait itself
+    // MARK: - Deadline bounds the wait itself
 
     func testDeadlineBoundsTheWait() async throws {
         let session = Xray.shared.newSession()
@@ -264,7 +264,7 @@ final class LifecycleFixTests: XCTestCase {
         XCTAssertTrue(contents.isEmpty, "nothing may be fetched for garbage input")
     }
 
-    // MARK: - Audit R3: a task cancelled before the handler installs returns
+    // MARK: - Pre-cancelled deadline start throws cancellation
 
     func testPreCancelledDeadlineStartThrowsCancellation() async throws {
         for _ in 1...10 {
@@ -294,7 +294,7 @@ final class LifecycleFixTests: XCTestCase {
         }
     }
 
-    // MARK: - Audit R5: the record means executing, never queued
+    // MARK: - Lane record means executing, never queued
 
     func testQueuedCallsSetNoRecord() async throws {
         let holder = Task.detached { EngineTransport.testHoldLane(method: "holder", seconds: 5) }
@@ -307,7 +307,7 @@ final class LifecycleFixTests: XCTestCase {
         await queued.value
     }
 
-    // MARK: - Audit R5: health waits for a busy lane instead of crying wedged
+    // MARK: - Health waits for a busy lane
 
     func testHealthWaitsForBusyLane() async throws {
         // Held past the probe timeout: without busy-wait the probe would
@@ -324,7 +324,7 @@ final class LifecycleFixTests: XCTestCase {
         await holder.value
     }
 
-    // MARK: - Audit R4/R5: a released session's orphan is reaped, session deallocs
+    // MARK: - Released session orphan is reaped
 
     func testReleasedSessionTimeoutReapsOrphanAndDeallocates() async throws {
         let release = DispatchSemaphore(value: 0)
@@ -346,5 +346,97 @@ final class LifecycleFixTests: XCTestCase {
         release.signal()
         try await wait(for: { weakSession == nil }, "session leaked past its orphan")
         try await wait(for: { (try? Xray.shared.isRunning()) == false }, "orphan kept running")
+    }
+
+    // MARK: - Cross-session epochs
+
+    func testStaleTimeoutCleanupStandsDownForNewerStart() async throws {
+        // First launch hangs past deadline, so cleanup parks. A second start
+        // before the orphan settles must survive its arrival.
+        let first = Xray.shared.newSession()
+        // Semaphore gate: launch cannot win early on a slow runner.
+        let release = DispatchSemaphore(value: 0)
+        first.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
+        defer {
+            first.launchOverride = nil
+            try? Xray.shared.stop()
+        }
+        do {
+            try await first.start(.json(minimalJSON), deadline: 0.05)
+            XCTFail("expected a timeout")
+        } catch let error as XrayError {
+            guard case .timedOut = error else {
+                return XCTFail("expected .timedOut, got \(error)")
+            }
+        }
+        XCTAssertNil(first.connectedSince)
+        let second = Xray.shared.newSession()
+        try second.start(rawJSON: minimalJSON)
+        // Orphan still unsettled: releasing now proves parked cleanup stands
+        // down against the newer instance.
+        release.signal()
+        XCTAssertTrue(try Xray.shared.isRunning())
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertTrue(
+            try Xray.shared.isRunning(),
+            "the stale timeout cleanup killed the newer instance"
+        )
+        XCTAssertNotNil(second.connectedSince)
+    }
+
+    func testDeadlineStartCancellationIsPrompt() async throws {
+        let session = Xray.shared.newSession()
+        session.launchOverride = { _ in Thread.sleep(forTimeInterval: 5) }
+        defer { session.launchOverride = nil }
+        let task = Task {
+            try await session.start(.json(minimalJSON), deadline: 30)
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        task.cancel()
+        let waited = Date()
+        do {
+            try await task.value
+            XCTFail("expected cancellation")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(waited), 5)
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+        XCTAssertNil(session.connectedSince)
+        XCTAssertFalse(try Xray.shared.isRunning())
+    }
+
+    // MARK: - Restart and deadline paths
+
+    func testSecondStartReplacesFirst() throws {
+        let session = Xray.shared.newSession()
+        try session.start(rawJSON: minimalJSON)
+        XCTAssertTrue(try session.isRunning())
+        XCTAssertNotNil(session.connectedSince)
+        // Second launch on the same session replaces the first.
+        try session.start(rawJSON: minimalJSON)
+        XCTAssertTrue(try session.isRunning())
+        XCTAssertNotNil(session.connectedSince)
+        try session.stop()
+        XCTAssertFalse(try session.isRunning())
+    }
+
+    func testDeadlineExceededThrowsTimedOut() async throws {
+        let session = Xray.shared.newSession()
+        // Semaphore gate: launch cannot win early on a slow runner.
+        let release = DispatchSemaphore(value: 0)
+        session.launchOverride = { _ in _ = release.wait(timeout: .now() + 30) }
+        defer { session.launchOverride = nil }
+        do {
+            try await session.start(.json(minimalJSON), deadline: 0.05)
+            XCTFail("expected .timedOut")
+        } catch let error as XrayError {
+            guard case .timedOut = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+        }
+        release.signal()
+        XCTAssertNil(session.connectedSince)
+        XCTAssertFalse(try session.isRunning())
     }
 }

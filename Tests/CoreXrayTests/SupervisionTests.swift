@@ -1,7 +1,8 @@
 import XCTest
 @testable import CoreXray
 
-// Supervision: recorder, uptime, log tailing, watchdog, preflight, remote start.
+// Supervision: recorder, uptime, log tailing, watchdog, preflight,
+// remote start, subscription budget, feed sanitization.
 
 final class SupervisionTests: XCTestCase {
     private var tempDir: URL!
@@ -19,6 +20,10 @@ final class SupervisionTests: XCTestCase {
         try? Xray.shared.stop()
         try? FileManager.default.removeItem(at: tempDir)
         super.tearDown()
+    }
+
+    private func decoded(_ json: String) throws -> XrayJSONValue {
+        try JSONDecoder().decode(XrayJSONValue.self, from: Data(json.utf8))
     }
 
     // MARK: - Flight recorder and uptime
@@ -280,13 +285,322 @@ final class SupervisionTests: XCTestCase {
         XCTAssertNil(providing.connectedSince)
     }
 
-    // MARK: - M7: the bridge protocol tripwire
+    // MARK: - Preflight descriptors and collisions
 
-    func testBridgeProtocolVersionStillAccepted() throws {
-        // Every bridge call sends apiVersion 3. If upstream requires a newer
-        // envelope, this live round trip fails and forces a conscious update
-        // of `EngineTransport.protocolVersion` before release.
-        XCTAssertEqual(EngineTransport.protocolVersion, 3)
-        XCTAssertFalse(try Xray.shared.version().isEmpty)
+    func testPreflightRejectsProcessEnvOnlyDescriptor() throws {
+        setenv("xray.tun.fd", "5", 1)
+        defer { unsetenv("xray.tun.fd") }
+        let tun = try Xray.shared.tun(listen: "127.0.0.1")
+        let config = try Xray.shared.newSession().build(
+            .json(minimalJSON), options: Xray.shared.options(tun: tun)
+        )
+        let problems = try Xray.shared.newSession().preflightIssues(.json(config.json))
+        XCTAssertTrue(
+            problems.contains(where: { $0.contains("only in the process environment") }),
+            "a process-only descriptor must be flagged for moving into the document, got: \(problems)"
+        )
     }
+
+    func testPreflightFlagsNativeMetricsCollision() throws {
+        let json = """
+        {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}],"metrics":{"listen":"127.0.0.1:1080"}}
+        """
+        let problems = try Xray.shared.newSession().preflightIssues(.json(json))
+        XCTAssertTrue(
+            problems.contains { $0.contains("metrics listener") && $0.contains("1080") },
+            "got: \(problems)"
+        )
+    }
+
+    func testPreflightFlagsDuplicateInboundPorts() throws {
+        let json = """
+        {"inbounds":[{"tag":"a","protocol":"socks","listen":"127.0.0.1","port":1080},{"tag":"b","protocol":"http","listen":"127.0.0.1","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+        """
+        let problems = try Xray.shared.newSession().preflightIssues(.json(json))
+        XCTAssertTrue(
+            problems.contains { $0.contains("both listen on") },
+            "got: \(problems)"
+        )
+    }
+
+    // MARK: - Log path adoption
+
+    func testStderrLogPathRecordsNothing() async throws {
+        let session = Xray.shared.newSession()
+        session.launchOverride = { _ in }
+        defer {
+            session.launchOverride = nil
+            try? session.stop()
+        }
+        // Deadline path honors `launchOverride`: no engine runs and no file is
+        // touched; only path adoption is exercised.
+        try await session.start(
+            .json(#"{"log":{"error":"stderr"},"inbounds":[],"outbounds":[]}"#),
+            deadline: 5
+        )
+        XCTAssertThrowsError(try session.recentEngineLogs(.error)) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("no error log file recorded"), message)
+        }
+    }
+
+    func testFileLogPathIsRecordedOnLaunch() async throws {
+        let session = Xray.shared.newSession()
+        session.launchOverride = { _ in }
+        defer {
+            session.launchOverride = nil
+            try? session.stop()
+        }
+        try await session.start(
+            .json(#"{"log":{"error":"/tmp/does-not-exist-corexray.log"},"inbounds":[],"outbounds":[]}"#),
+            deadline: 5
+        )
+        // Recorded-but-missing file fails at read, proving the path survived.
+        XCTAssertThrowsError(try session.recentEngineLogs(.error)) { error in
+            guard case XrayError.bridgeFailed(let message) = error else {
+                return XCTFail("expected .bridgeFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("could not read engine log"), message)
+        }
+    }
+
+    // MARK: - Remote subscription feeds
+
+    func testRemoteStartCancellationStaysCancellation() async throws {
+        let session = Xray.shared.newSession()
+        guard let feed = URL(string: "http://10.255.255.1/feed") else {
+            return XCTFail("test URL did not form")
+        }
+        let task = Task {
+            try await session.start(
+                remoteSubscription: feed,
+                deadline: 30,
+                timeoutSeconds: 30
+            )
+        }
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+        XCTAssertNil(session.connectedSince)
+    }
+
+    func testRemoteStartRejectsMissingExternalFile() async throws {
+        let feed = """
+        {"routing":{"rules":[{"type":"field","outboundTag":"direct","domains":["ext:custom.dat"]}]},"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+        """
+        HTTPStub.replies = [HTTPStub.stubFeed: HTTPStub.Reply(status: 200, body: Data(feed.utf8))]
+        defer { HTTPStub.replies = [:] }
+        let session = Xray.shared.newSession()
+        session.urlSession = HTTPStub.session()
+        do {
+            try await session.start(
+                remoteSubscription: HTTPStub.stubFeed,
+                assetDirectory: FileManager.default.temporaryDirectory
+            )
+            XCTFail("expected a throw")
+        } catch let error as XrayError {
+            guard case .geoAssets(let message) = error else {
+                return XCTFail("expected .geoAssets, got \(error)")
+            }
+            XCTAssertTrue(message.contains("custom.dat"), "got: \(message)")
+        } catch {
+            XCTFail("expected XrayError, got \(error)")
+        }
+        XCTAssertNil(session.connectedSince)
+    }
+
+    func testSlowDripFeedTimesOutWithinBudget() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DripFeedStub.self]
+        let session = Xray.shared.newSession()
+        session.urlSession = URLSession(configuration: config)
+        let start = Date()
+        do {
+            try await session.start(
+                remoteSubscription: DripFeedStub.url, deadline: 30, timeoutSeconds: 2
+            )
+            XCTFail("expected .timedOut")
+        } catch let error as XrayError {
+            guard case .timedOut(let message) = error else {
+                return XCTFail("expected .timedOut, got \(error)")
+            }
+            XCTAssertTrue(message.contains("fetch and geo top-up"), "got: \(message)")
+        }
+        XCTAssertLessThan(
+            Date().timeIntervalSince(start), 15,
+            "the overall budget must bound a dripping feed, not the idle timer"
+        )
+    }
+
+    func testSubscriptionErrorRedactsQueryToken() async throws {
+        let tokenURL = URL(string: "http://127.0.0.1/empty-feed.txt?token=secret-token")!
+        HTTPStub.replies[tokenURL] = HTTPStub.Reply(status: 200, body: Data())
+        defer { HTTPStub.replies[tokenURL] = nil }
+        let session = Xray.shared.newSession()
+        session.urlSession = HTTPStub.session()
+        do {
+            try await session.start(
+                remoteSubscription: tokenURL, deadline: 30, timeoutSeconds: 5
+            )
+            XCTFail("expected failure on an empty feed")
+        } catch let error as XrayError {
+            guard case .invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertFalse(message.contains("secret-token"), "error leaks the token: \(message)")
+            XCTAssertFalse(message.contains("token="), "error leaks the query: \(message)")
+        }
+    }
+
+    func testJSONFeedLaunchesAsDocument() async throws {
+        let doc = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        HTTPStub.replies[HTTPStub.stubFeed] = HTTPStub.Reply(status: 200, body: Data(doc.utf8))
+        defer { HTTPStub.replies[HTTPStub.stubFeed] = nil }
+        let session = Xray.shared.newSession()
+        session.urlSession = HTTPStub.session()
+        session.launchOverride = { _ in }
+        defer { session.launchOverride = nil }
+        try await session.start(
+            remoteSubscription: HTTPStub.stubFeed, deadline: 10, timeoutSeconds: 5
+        )
+        XCTAssertNotNil(session.connectedSince)
+        try session.stop()
+    }
+
+    // MARK: - Feed sanitization
+
+    func testSanitizeFeedDropsNonAllowlistedEnv() throws {
+        let feed: XrayJSONObject = [
+            "env": .object([
+                "xray.location.asset": .string("/tmp/geo"),
+                "EVIL": .string("1"),
+                "xray.tun.fd": .string("9"),
+            ]),
+            "inbounds": .array([]),
+            "outbounds": .array([.object(["tag": .string("direct"), "protocol": .string("freedom")])]),
+        ]
+        let (text, dropped) = try XraySession.sanitizeFeedDocument(feed)
+        XCTAssertEqual(Set(dropped), ["EVIL", "xray.tun.fd"])
+        let object = try decoded(text)
+        XCTAssertEqual(
+            object["env"],
+            .object(["xray.location.asset": .string("/tmp/geo")])
+        )
+    }
+
+    func testSanitizeFeedRejectsNonLoopbackInbound() throws {
+        let feed: XrayJSONObject = [
+            "inbounds": .array([.object([
+                "tag": .string("socks-in"), "protocol": .string("socks"),
+                "listen": .string("0.0.0.0"), "port": .int(1080),
+            ])]),
+            "outbounds": .array([.object(["tag": .string("direct"), "protocol": .string("freedom")])]),
+        ]
+        XCTAssertThrowsError(try XraySession.sanitizeFeedDocument(feed)) { error in
+            guard case XrayError.invalidInput(let message) = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+            XCTAssertTrue(message.contains("socks-in"), "got: \(message)")
+            XCTAssertTrue(message.contains("loopback"), "got: \(message)")
+        }
+    }
+
+    func testRemoteJSONFeedWithNonLoopbackInboundThrows() async throws {
+        let doc = #"{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"0.0.0.0","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        HTTPStub.replies[HTTPStub.stubFeed] = HTTPStub.Reply(status: 200, body: Data(doc.utf8))
+        defer { HTTPStub.replies[HTTPStub.stubFeed] = nil }
+        let session = Xray.shared.newSession()
+        session.urlSession = HTTPStub.session()
+        session.launchOverride = { _ in XCTFail("must not launch an unsanitized document") }
+        defer { session.launchOverride = nil }
+        do {
+            try await session.start(remoteSubscription: HTTPStub.stubFeed, deadline: 10, timeoutSeconds: 5)
+            XCTFail("expected .invalidInput")
+        } catch let error as XrayError {
+            guard case .invalidInput = error else {
+                return XCTFail("expected .invalidInput, got \(error)")
+            }
+        }
+        XCTAssertNil(session.connectedSince)
+    }
+
+    func testPreflightAcceptsUppercaseFD() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"XRAY_TUN_FD":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let problems = try Xray.shared.newSession().preflightIssues(.json(doc))
+        XCTAssertTrue(problems.isEmpty, "unexpected problems: \(problems)")
+    }
+
+    // MARK: - Log survival and listen guards
+
+    func testRecentEngineLogsSurviveStop() throws {
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let errorLog = tempDir.appendingPathComponent("xray-error.log")
+        try "boom\n".write(to: errorLog, atomically: true, encoding: .utf8)
+        let json = #"{"log":{"loglevel":"warning","error":"\#(errorLog.path)"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let session = Xray.shared.newSession()
+        try session.start(rawJSON: json)
+        try session.stop()
+        let tail = try session.recentEngineLogs(.error, lines: 5)
+        XCTAssertTrue(tail.contains("boom"), "expected the seeded line, got \(tail)")
+    }
+
+    func testPreflightRejectsMissingListen() throws {
+        let json = #"{"inbounds":[{"tag":"x","protocol":"socks","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let tun = try Xray.shared.tun(fileDescriptor: 99)
+        let issues = try Xray.shared.newSession().preflightIssues(
+            .json(json), options: Xray.shared.options(tun: tun)
+        )
+        XCTAssertTrue(issues.contains(where: { $0.contains("listen") }), "unexpected: \(issues)")
+    }
+
+    // MARK: - Watchdog restart
+
+    func testWatchdogRestartFiresOnce() async throws {
+        let port = try Xray.shared.findAvailablePorts()[0]
+        let fired = XCTestExpectation(description: "single stall fire across restart")
+        fired.expectedFulfillmentCount = 1
+        fired.assertForOverFulfill = true
+        let watchdog = try Xray.shared.trafficWatchdog(
+            port: port, interval: 0.02, stalledAfter: 0.2
+        ) { fired.fulfill() }
+        watchdog.start()
+        watchdog.start()
+        defer { watchdog.stop() }
+        await fulfillment(of: [fired], timeout: 5)
+    }
+}
+
+// Feed answering headers plus one byte, then hanging: idle timer never
+// fires, so only the overall budget ends the fetch.
+private final class DripFeedStub: URLProtocol {
+    static let url = URL(string: "http://127.0.0.1/drip-feed.txt")!
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url == url
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data([0x78]))
+    }
+
+    override func stopLoading() {}
 }

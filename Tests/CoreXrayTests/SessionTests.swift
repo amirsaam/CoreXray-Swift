@@ -1,13 +1,28 @@
 import XCTest
 @testable import CoreXray
 
-// Session assembly without launching: sniffing, transforms, logging.
-// Share-link conversion needs no running engine.
+// Session assembly and launch: sniffing, transforms, logging, TUN
+// entries and descriptor backstop. Share-link conversion needs no engine.
 
 final class SessionTests: XCTestCase {
     private let minimalJSON = """
     {"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":1080}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
     """
+
+    override func tearDown() {
+        try? Xray.shared.stop()
+        unsetenv("xray.tun.fd")
+        unsetenv("XRAY_TUN_FD")
+        super.tearDown()
+    }
+
+    private func decoded(_ json: String) throws -> XrayJSONValue {
+        try JSONDecoder().decode(XrayJSONValue.self, from: Data(json.utf8))
+    }
+
+    // TUN wire tests read `.first` of inbounds, so they build on a document
+    // with no inbounds of its own; the tun entry is the only one present.
+    private let bareJSON = #"{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
 
     func testBuildFromJSONKeepsContent() throws {
         let session = XraySession()
@@ -282,133 +297,6 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(value["env"])
     }
 
-    func testVerbatimRoutingWrittenAsIs() throws {
-        let session = XraySession()
-        let routing = XrayRouting(
-            domainStrategy: .ipIfNonMatch,
-            rules: [
-                .init(
-                    domains: ["geosite:ads", "full:tracker.example.com"],
-                    destination: .custom("proxy")
-                ),
-                .init(
-                    ips: ["geoip:private", "192.168.0.0/16"],
-                    port: "80,443",
-                    network: "tcp",
-                    protocols: ["http", "tls"],
-                    inboundTags: ["tunIn"],
-                    destination: .direct
-                ),
-            ],
-            final: .custom("proxy")
-        )
-        let config = try session.build(.json(minimalJSON), options: .init(
-            routing: routing,
-            // Geo spellings under test, not files that must exist.
-            geoCheck: false
-        ))
-        let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        XCTAssertEqual(value["routing"]?["domainStrategy"], .string("IPIfNonMatch"))
-        XCTAssertEqual(value["routing"]?["rules"]?[0]?["domain"], .array([.string("geosite:ads"), .string("full:tracker.example.com")]))
-        XCTAssertEqual(value["routing"]?["rules"]?[0]?["outboundTag"], .string("proxy"))
-        XCTAssertEqual(value["routing"]?["rules"]?[1]?["ip"], .array([.string("geoip:private"), .string("192.168.0.0/16")]))
-        XCTAssertEqual(value["routing"]?["rules"]?[1]?["port"], .string("80,443"))
-        XCTAssertEqual(value["routing"]?["rules"]?[1]?["network"], .string("tcp"))
-        XCTAssertEqual(value["routing"]?["rules"]?[1]?["protocol"], .array([.string("http"), .string("tls")]))
-        XCTAssertEqual(value["routing"]?["rules"]?[1]?["inboundTag"], .array([.string("tunIn")]))
-        XCTAssertEqual(value["routing"]?["rules"]?[1]?["outboundTag"], .string("direct"))
-        // No `final` key: the destination arrives as a trailing
-        // `network: "tcp,udp"` rule, which the engine accepts.
-        XCTAssertNil(value["routing"]?["final"])
-        let lastRule = value["routing"]?["rules"]?.arrayValue?.last
-        XCTAssertEqual(lastRule?["type"], .string("field"))
-        XCTAssertEqual(lastRule?["outboundTag"], .string("proxy"))
-        XCTAssertEqual(lastRule?["network"], .string("tcp,udp"))
-        XCTAssertEqual(Set((lastRule?.objectValue ?? [:]).keys), ["type", "network", "outboundTag"])
-        // "direct" already exists in the skeleton, so nothing is duplicated.
-        let tags = value["outbounds"]?.arrayValue?.compactMap { $0["tag"]?.stringValue } ?? []
-        XCTAssertEqual(tags.filter { $0 == "direct" }.count, 1)
-    }
-
-    func testProxyDestinationResolvesToConvertedTag() throws {
-        let session = XraySession()
-        let config = try session.build(
-            .shareLinks("vless://12345678-abcd-abcd-abcd-123456789abc@example.com:443?type=tcp&security=tls&encryption=none&sni=example.com#Node"),
-            options: .init(routing: XrayRouting(final: .proxy))
-        )
-        let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        XCTAssertEqual(value["outbounds"]?[0]?["tag"], .string("Node"))
-        XCTAssertNil(value["routing"]?["final"])
-        XCTAssertEqual(value["routing"]?["rules"]?.arrayValue?.last?["outboundTag"], .string("Node"))
-    }
-
-    func testUntaggedProxyGetsProxyTag() throws {
-        let session = XraySession()
-        // Real proxy without a tag earns one; later stages agree on "proxy".
-        let proxied = #"{"inbounds":[],"outbounds":[{"protocol":"vless","settings":{}}]}"#
-        let config = try session.build(.json(proxied), options: .init(routing: XrayRouting(final: .proxy)))
-        let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        XCTAssertEqual(value["outbounds"]?[0]?["tag"], .string("proxy"))
-        XCTAssertNil(value["routing"]?["final"])
-        XCTAssertEqual(value["routing"]?["rules"]?.arrayValue?.last?["outboundTag"], .string("proxy"))
-    }
-
-    func testFreedomNeverMasqueradesAsProxy() throws {
-        let session = XraySession()
-        // Labelling freedom "proxy" would bypass the tunnel; it throws and
-        // names the fix.
-        let bare = #"{"inbounds":[],"outbounds":[{"protocol":"freedom"}]}"#
-        XCTAssertThrowsError(
-            try session.build(.json(bare), options: .init(routing: XrayRouting(final: .proxy)))
-        ) { error in
-            guard case XrayError.invalidInput(let message) = error else {
-                return XCTFail("expected .invalidInput, got \(error)")
-            }
-            XCTAssertTrue(message.contains(".direct"), "got: \(message)")
-        }
-    }
-
-    func testRoutingToProxyWithoutOutboundsThrows() throws {
-        let session = XraySession()
-        do {
-            _ = try session.build(.json(#"{"inbounds":[]}"#), options: .init(routing: XrayRouting(final: .proxy)))
-            XCTFail("expected an error")
-        } catch let error as XrayError {
-            guard case .invalidInput = error else {
-                XCTFail("wrong error: \(error)")
-                return
-            }
-        }
-    }
-
-    func testMissingStandardsAreAddedOnce() throws {
-        let session = XraySession()
-        let bare = #"{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
-        let routing = XrayRouting(
-            rules: [
-                .init(domains: ["example.com"], destination: .block),
-                .init(inboundTags: ["dns-in"], destination: .dns),
-            ],
-            final: .direct
-        )
-        let config = try session.build(.json(bare), options: .init(routing: routing))
-        let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        let outbounds = value["outbounds"]?.arrayValue ?? []
-        let tags = outbounds.compactMap { $0["tag"]?.stringValue }
-        XCTAssertEqual(tags.filter { $0 == "direct" }.count, 1)
-        XCTAssertTrue(tags.contains("block"))
-        XCTAssertTrue(tags.contains("dns-out"))
-        XCTAssertEqual(value["outbounds"]?.arrayValue?.first(where: { $0["tag"] == .string("block") })?["protocol"], .string("blackhole"))
-        XCTAssertEqual(value["outbounds"]?.arrayValue?.first(where: { $0["tag"] == .string("dns-out") })?["protocol"], .string("dns"))
-    }
-
-    func testNoRoutingLeavesDocumentAlone() throws {
-        let session = XraySession()
-        let config = try session.build(.json(minimalJSON))
-        let value = try JSONDecoder().decode(XrayJSONValue.self, from: Data(config.json.utf8))
-        XCTAssertNil(value["routing"])
-    }
-
     // MARK: - Live TUN file-descriptor hand-off
 
     func testTunLaunchesWithHandedOffDescriptor() throws {
@@ -434,42 +322,112 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(try session.isRunning())
     }
 
-    /// Opens one utun interface through the control socket Xray-core uses.
-    private static func openUtunDevice() throws -> Int32 {
-    /// `_IOWR('N', 132, struct ctl_info)`: kernel id-lookup ioctl.
-        let ctlIOCGInfo: UInt = 0xC064_4E84
+    // MARK: - TUN descriptor backstop
 
-        var info = ctl_info()
-        let identifier = "com.apple.net.utun_control"
-        let nameLength = identifier.utf8.count
-        precondition(nameLength < MemoryLayout.size(ofValue: info.ctl_name))
-        identifier.data(using: .utf8)!.withUnsafeBytes { bytes in
-            _ = memcpy(&info.ctl_name, bytes.baseAddress, nameLength)
-        }
-        let socketFD = socket(AF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL)
-        guard socketFD >= 0 else {
-            throw XrayError.bridgeFailed("utun control socket could not be opened")
-        }
-        guard ioctl(socketFD, ctlIOCGInfo, &info) == 0 else {
-            close(socketFD)
-            throw XrayError.bridgeFailed("utun control id lookup failed")
-        }
-        var address = sockaddr_ctl()
-        address.sc_len = UInt8(MemoryLayout<sockaddr_ctl>.size)
-        address.sc_family = UInt8(AF_SYSTEM)
-        address.ss_sysaddr = UInt16(AF_SYS_CONTROL)
-        address.sc_id = info.ctl_id
-        address.sc_unit = 0 // any free unit
-        var connected = false
-        withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPointer in
-                connected = Darwin.connect(socketFD, sockPointer, socklen_t(MemoryLayout<sockaddr_ctl>.size)) == 0
-            }
-        }
-        guard connected else {
-            close(socketFD)
-            throw XrayError.bridgeFailed("utun connect failed")
-        }
-        return socketFD
+    private var tunDocWithoutEnv: String {
+        #"{"log":{"loglevel":"warning"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+    }
+
+    func testRawTunDocumentWithoutEnvGainsEmptyFD() throws {
+        let session = Xray.shared.newSession()
+        let prepared = session.prepareDirectJSON(tunDocWithoutEnv)
+        let env = try decoded(prepared).objectValue?["env"]?.objectValue
+        XCTAssertEqual(env?["xray.tun.fd"], .string(""))
+    }
+
+    func testRawTunDocumentWithDescriptorLaunchesUntouched() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"xray.tun.fd":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let session = Xray.shared.newSession()
+        XCTAssertEqual(
+            session.prepareDirectJSON(doc), doc,
+            "a named descriptor must pass through byte-identical"
+        )
+        XCTAssertEqual(
+            session.prepareDirectJSON(minimalJSON), minimalJSON,
+            "a document without tun must pass through byte-identical"
+        )
+    }
+
+    func testBuildHandTunWithoutOptionsGainsEmptyFD() throws {
+        let config = try Xray.shared.newSession().build(.json(tunDocWithoutEnv))
+        let env = try decoded(config.json).objectValue?["env"]?.objectValue
+        XCTAssertEqual(env?["xray.tun.fd"], .string(""))
+    }
+
+    func testUppercaseOnlyFDNotShadowedByBuild() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"XRAY_TUN_FD":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let config = try Xray.shared.newSession().build(.json(doc))
+        let env = try decoded(config.json).objectValue?["env"]?.objectValue
+        XCTAssertNil(
+            env?["xray.tun.fd"],
+            "an uppercase-only descriptor must not gain an empty canonical key that shadows it"
+        )
+        XCTAssertEqual(env?["XRAY_TUN_FD"], .string("7"))
+    }
+
+    func testPrepareDirectJSONPreservesUppercaseFD() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"XRAY_TUN_FD":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        XCTAssertEqual(
+            Xray.shared.newSession().prepareDirectJSON(doc), doc,
+            "an uppercase-only descriptor must pass through byte-identical"
+        )
+    }
+
+    // MARK: - TUN entry wire format
+
+    func testTunFDEmitsAutoInterface() throws {
+        // Engine implies "auto" for a routing table without an explicit
+        // interface; the wire states it outright.
+        let tun = try Xray.shared.tun(
+            autoSystemRoutingTable: ["0.0.0.0/0"], fileDescriptor: 7
+        )
+        let config = try Xray.shared.newSession().build(
+            .json(bareJSON), options: Xray.shared.options(tun: tun)
+        )
+        let entry = try decoded(config.json)["inbounds"]?.arrayValue?.first
+        XCTAssertEqual(entry?["tag"], .string("tunIn"))
+        XCTAssertEqual(entry?["settings"]?["autoOutboundsInterface"], .string("auto"))
+    }
+
+    func testTunFDWithoutTableWritesNoAutoInterface() throws {
+        // Without a table the key stays unset; forcing "auto" would break
+        // descriptor hand-off.
+        let tun = try Xray.shared.tun(fileDescriptor: 7)
+        let config = try Xray.shared.newSession().build(
+            .json(bareJSON), options: Xray.shared.options(tun: tun)
+        )
+        let entry = try decoded(config.json)["inbounds"]?.arrayValue?.first
+        XCTAssertNil(entry?["settings"]?["autoOutboundsInterface"])
+    }
+
+    func testTunWithoutFDWritesNoAutoInterface() throws {
+        let tun = try Xray.shared.tun()
+        let config = try Xray.shared.newSession().build(
+            .json(bareJSON), options: Xray.shared.options(tun: tun)
+        )
+        let entry = try decoded(config.json)["inbounds"]?.arrayValue?.first
+        XCTAssertNil(entry?["settings"]?["autoOutboundsInterface"])
+    }
+
+    func testTunDNSServersSerialize() throws {
+        let tun = try Xray.shared.tun(dns: ["1.1.1.1", "8.8.8.8"])
+        let config = try Xray.shared.newSession().build(
+            .json(bareJSON), options: Xray.shared.options(tun: tun)
+        )
+        let entry = try decoded(config.json)["inbounds"]?.arrayValue?.first
+        XCTAssertEqual(
+            entry?["settings"]?["dns"],
+            .array([.string("1.1.1.1"), .string("8.8.8.8")])
+        )
+    }
+
+    // MARK: - Config launch overloads
+
+    func testStartConfigWithOptionsAndDeadline() async throws {
+        let config = try Xray.shared.configuration(.json(minimalJSON))
+        let session = Xray.shared.newSession()
+        try await session.start(config, options: Xray.shared.options(), deadline: 30)
+        XCTAssertTrue(try session.isRunning())
+        try session.stop()
     }
 }

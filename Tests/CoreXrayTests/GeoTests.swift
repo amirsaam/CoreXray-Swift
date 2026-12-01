@@ -2,6 +2,7 @@ import XCTest
 @testable import CoreXray
 
 // Downloader tests over an in-process HTTP stub: no packets, no fixtures.
+// Covers asset spelling, gate decisions, and download error taxonomy.
 
 final class GeoTests: XCTestCase {
     private var tempDir: URL!
@@ -342,5 +343,45 @@ final class GeoTests: XCTestCase {
         try await downloader.download(into: dest)
         XCTAssertTrue(XrayGeoAssets.verify(at: dest.appendingPathComponent("geoip.dat").path))
         XCTAssertTrue(XrayGeoAssets.verify(at: dest.appendingPathComponent("geosite.dat").path))
+    }
+
+    // MARK: - Underscore asset spelling
+
+    func testUnderscoreAssetEnvSpellingIsHonored() throws {
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let framing = Data([0x0A, 0x02, 0x00, 0x00]) + Data(repeating: 0, count: 64)
+        try framing.write(to: tempDir.appendingPathComponent("geosite.dat"))
+        let json = #"{"env":{"XRAY_LOCATION_ASSET":"\#(tempDir.path)"},"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let routing = Xray.shared.routing(
+            rules: [Xray.shared.routingRule(domains: ["geosite:category-ads-all"], destination: .direct)],
+            final: .direct
+        )
+        // Underscore spelling must locate the database with geo check on.
+        _ = try Xray.shared.newSession().build(.json(json), options: Xray.shared.options(routing: routing))
+    }
+
+    // MARK: - Download error taxonomy
+
+    func testGeoDownload404IsBridgeFailure() async throws {
+        HTTPStub.replies = [
+            HTTPStub.stubIP: HTTPStub.Reply(status: 200, body: Data([0x0A, 0x02, 0x00, 0x00])),
+            HTTPStub.stubSite: HTTPStub.Reply(status: 404, body: Data()),
+        ]
+        let downloader = XrayGeoDownloader(geoIPURL: HTTPStub.stubIP, geoSiteURL: HTTPStub.stubSite)
+        downloader.urlSession = HTTPStub.session()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreXrayGeoTaxonomyTests")
+            .appendingPathComponent(UUID().uuidString)
+        do {
+            try await downloader.download(into: dir)
+            XCTFail("expected a download error")
+        } catch {
+            // Server failure is a bridge failure naming URL and status.
+            guard case XrayError.bridgeFailed(let message) = error else {
+                return XCTFail("expected .bridgeFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("404"), "got: \(message)")
+        }
+        try? FileManager.default.removeItem(at: dir)
     }
 }

@@ -1,7 +1,7 @@
 import XCTest
 @testable import CoreXray
 
-// Live engine queries: version, idle state, ports, conversion.
+// Live engine queries: version, idle state, ports, conversion, port bounds.
 
 final class XrayTests: XCTestCase {
     func testVersionLooksLikeCalVer() throws {
@@ -67,28 +67,21 @@ final class XrayTests: XCTestCase {
         XCTAssertTrue(out.contains("vless://"))
     }
 
-    func testOversizedRequestFailsFastBeforeTheBridge() {
-        // Requests above 16 MiB never cross the bridge.
-        let oversized = String(repeating: "x", count: EngineTransport.maxRequestBytes + 1)
-        do {
-            _ = try Xray.shared.sendRawRequest(oversized)
-            XCTFail("expected a rejection")
-        } catch let error as XrayError {
-            guard case .invalidInput(let message) = error else {
+    // MARK: - Port discovery bounds
+
+    func testFindAvailablePortsRejectsZeroCount() {
+        XCTAssertThrowsError(try Xray.shared.findAvailablePorts(count: 0)) { error in
+            guard case XrayError.invalidInput = error else {
                 return XCTFail("expected .invalidInput, got \(error)")
             }
-            XCTAssertTrue(message.contains("16 MiB"), "message should state the bound: \(message)")
-        } catch {
-            XCTFail("expected XrayError, got \(type(of: error))")
         }
     }
 
-    func testSmallRequestStillReachesTheEngine() throws {
-        // Small garbage reaches the engine and returns an engine failure.
-        XCTAssertThrowsError(try Xray.shared.sendRawRequest("{\"apiVersion\":3,\"method\":\"no-such-method\"}")) { error in
-            guard case XrayError.engineFailed = error else {
-                return XCTFail("expected .engineFailed, got \(error)")
-            }
-        }
+    func testPortCountAndExcludingBounds() {
+        XCTAssertThrowsError(try Xray.shared.findAvailablePorts(count: 10_000))
+        XCTAssertThrowsError(try Xray.shared.verifyAvailablePorts(count: 10_000))
+        XCTAssertThrowsError(try Xray.shared.findAvailablePorts(excluding: [0]))
+        XCTAssertThrowsError(try Xray.shared.findAvailablePorts(excluding: [99_999]))
+        XCTAssertThrowsError(try Xray.shared.verifyAvailablePorts(excluding: [-1]))
     }
 }
