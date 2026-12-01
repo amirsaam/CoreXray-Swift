@@ -4,9 +4,15 @@ For maintainers and contributors. Consumers use `README.md` and `Examples/`.
 
 ## Ground rules
 
-- CI must be green. Every push and PR runs `swift build` and `swift test`
-  with `-Xswiftc -warnings-as-errors`, plus the iOS and tvOS Simulator
-  availability builds.
+- CI must be green. The shared `verify.yml` suite (single `swift test` with
+  `-Xswiftc -warnings-as-errors`, then the iOS and tvOS Simulator
+  availability builds) runs through `ci.yml`, gated on what changed:
+  docs-only pushes run no macOS jobs, and tagged commits are verified by
+  the release workflow instead of CI. `core-update.yml` verifies bump
+  branches itself, because token-opened PRs trigger no CI.
+- Clean-break versioning: no `@available` shims, no deprecated aliases. A
+  rename removes the old name. Tags are empty `chore: tag <version>`
+  commits; never tag a code commit directly.
 - Clean-break versioning: no `@available` shims, no deprecated aliases. A
   rename removes the old name; consumers pin with `.upToNextMinor`.
 - The typed API covers VPN-app needs; everything else goes through raw
@@ -37,22 +43,27 @@ Core update flow:
 
 Cutting a release (maintainer): take the epoch from the pinned
 core (`26.11.9` → `261109`), keep the Swift major/minor unchanged unless the
-Swift code changed since the last tag, then push the tag:
+Swift code changed since the last tag, then cut an empty commit and tag it:
 
 ```bash
+git commit --allow-empty -m "chore: tag 261109.1.1"
 git tag 261109.1.1
-git push origin 261109.1.1
+git push origin main 261109.1.1
 ```
 
-The push drafts the release (`Draft release notes` workflow): a
-**draft** named `v261109.1.1` in the house format, with a bold title, Core/Swift
-lines, `NEW` / `CHANGES` / `FIXES` pre-filled with the "contains no …"
-lines, and a Full Changelog compare link. Fill the three sections, then
-publish the draft by hand. The workflow never publishes; if the release
-already exists it does nothing, so re-pushing a tag is safe.
+The tag always points at a commit that names the release; never tag a code
+commit directly.
 
-Tag pushes run the CI suite on the tag, so a red commit is still caught. Delete the tag and release if that happens and re-cut. The release name
-keeps the `v` prefix (`v261031.1.0`); the tag itself is bare.
+The push drafts the release (`Draft a Release` workflow): first the shared
+`verify.yml` suite proves the tagged commit green, then a **draft** named
+`v261109.1.1` is created in the house format, with a bold title, Core/Swift
+lines, `NEW` / `CHANGES` / `FIXES`, and a Full Changelog compare link. The
+Core `vOld` → `vNew` line is generated from the pin diff against the
+previous tag; the three sections stay as placeholders. Fill them from what
+actually changed between the releases — never from commit messages — then
+publish the draft by hand. The workflow never publishes; if the release
+already exists it does nothing, so re-pushing a tag is safe. A red tagged
+commit produces no draft: fix it, move the tag, and push again.
 
 A Swift-only release (same core) skips the PR flow entirely: push the Swift
 changes, then tag `<same-epoch>.<major>.<minor+1>`, or `<major+1>.0` for a
@@ -116,5 +127,7 @@ Tests/CoreXrayTests/          engine, session, and downloader tests (HTTPStub
                              keeps downloads and feeds hermetic: no packets)
 scripts/update_package.py    manifest rewriter used by the core-check workflow
 scripts/pr_notes.py         PR-body builder: strips upstream boilerplate, English translation
-.github/workflows/core-update.yml    nightly upstream check; opens core-update PRs, never releases
+.github/workflows/            verify.yml (shared suite); ci.yml (change-gated
+                              caller); release.yml (verify tag, draft notes);
+                              core-update.yml (nightly pin check, bump PRs)
 ```
