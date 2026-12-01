@@ -1,47 +1,76 @@
 name: CI
 
-# Every push and pull request builds the package and runs the full suite on
-# macOS. The nightly engine-bump workflow has its own post-update check; this
-# one guards the Swift code itself.
+# Runner-time conditionals: documentation-only pushes never reach a runner. The
+# detector is skipped on tag pushes — tagged commits belong to the release
+# workflow, which verifies them itself before drafting, so CI must not repeat
+# that work here. Everything else is decided by what changed: the suite runs
+# for library or test changes, the simulator builds for library changes only.
+# Manual dispatch always runs everything. Pushes are scoped to main so a
+# PR-branch push does not run the same suite twice (once for push, once for
+# pull_request).
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
-  build-and-test:
-    name: Build and test
-    runs-on: macos-latest
+  release-check:
+    name: Release Check
+    runs-on: ubuntu-24.04
+    outputs:
+      tagged: ${{ steps.tag.outputs.tagged }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Build
-        run: swift build -Xswiftc -warnings-as-errors
+      - id: tag
+        run: |
+          # A release pushes main and its tag as two events. The release
+          # workflow owns verification for a tagged commit, so CI must not
+          # repeat it on the branch event.
+          if git tag --points-at "${{ github.sha }}" | grep -q .; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Test
-        run: swift test -Xswiftc -warnings-as-errors
-
-  tvos-availability:
-    # tvOS is a declared platform but nothing ever built it. This job keeps
-    # that promise: a missing tvOS slice in the downloaded xcframework or a
-    # non-tvOS API use fails here instead of in a consumer's project.
-    name: Build for tvOS Simulator
-    runs-on: macos-latest
+  changes:
+    name: Change Detector
+    runs-on: ubuntu-24.04
+    needs: release-check
+    if: github.event_name != 'push' || needs.release-check.outputs.tagged != 'true'
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      tests: ${{ steps.filter.outputs.tests }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Build for tvOS Simulator
-        run: xcodebuild build -scheme CoreXray-Swift -destination 'generic/platform=tvOS Simulator' CODE_SIGNING_ALLOWED=NO
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            code:
+              - 'Sources/**'
+              - 'Package.swift'
+            tests:
+              - 'Tests/**'
 
-  ios-availability:
-    # The macOS build above cannot see iOS availability: an iOS 16-only
-    # API compiles fine on macOS 13 and breaks every app consumer on
-    # iOS 15 instead (this happened with Duration/ContinuousClock).
-    # This job builds the iOS 15-floor target so that class of bug
-    # fails here, not in a user's project.
-    name: Build for iOS Simulator
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build for iOS Simulator
-        run: xcodebuild build -scheme CoreXray-Swift -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+  verify:
+    name: Verify
+    needs: [release-check, changes]
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && needs.release-check.outputs.tagged != 'true')
+    uses: ./.github/workflows/verify.yml
+    with:
+      run-suite: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.tests == 'true' }}
+      run-simulators: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}

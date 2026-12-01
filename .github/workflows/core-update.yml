@@ -1,4 +1,4 @@
-name: Propose core update
+name: Core Update Check
 
 # Nightly (or manual) check: if XTLS/libXray published something newer than
 # the release pinned in Package.swift, hash its asset, rewrite the manifest
@@ -153,17 +153,14 @@ jobs:
     # GITHUB_TOKEN do not trigger push/pull_request workflows (GitHub
     # limitation), so without this job a new engine binary would merge
     # with no build or test run behind it.
-    name: Build and test the bumped pin
+    name: Verify the bumped pin
     needs: propose
     if: needs.propose.outputs.changed == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: core/v${{ needs.propose.outputs.version }}
-
-      - name: Build
-        run: swift build -Xswiftc -warnings-as-errors
-
-      - name: Test
-        run: swift test -Xswiftc -warnings-as-errors
+    uses: ./.github/workflows/verify.yml
+    with:
+      ref: core/v${{ needs.propose.outputs.version }}
+      run-suite: true
+      # The xcframework itself changed here, so the simulator slice guard
+      # runs too — a bumped engine missing its tvOS slice must fail the
+      # bump, not a consumer's project.
+      run-simulators: true

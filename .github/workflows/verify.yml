@@ -1,0 +1,75 @@
+name: Verify
+
+# The shared build-and-test suite, callable from CI, Release, and the core
+# updater. Callers decide what runs via inputs; the simulator builds are
+# staged behind the suite job, so a red compile or red suite fails fast
+# instead of burning two more macOS runners on a doomed run.
+
+on:
+  workflow_call:
+    inputs:
+      run-suite:
+        description: Compile and run the full test suite on macOS
+        type: boolean
+        required: false
+        default: true
+      run-simulators:
+        description: Compile for the iOS and tvOS simulators
+        type: boolean
+        required: false
+        default: true
+      ref:
+        description: Ref to check out instead of the caller's SHA
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: Build on macOS + Tests
+    if: inputs.run-suite
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+
+      - name: Build and test
+        run: swift test -Xswiftc -warnings-as-errors
+
+  build-ios:
+    # The macOS suite above cannot see iOS availability: an iOS 16-only
+    # API compiles fine on macOS 13 and breaks every app consumer on
+    # iOS 15 instead (this happened with Duration/ContinuousClock).
+    # This job builds the iOS 15-floor target so that class of bug
+    # fails here, not in a user's project.
+    name: Build on iOS
+    needs: [suite]
+    if: inputs.run-simulators
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+
+      - name: Build for iOS Simulator
+        run: xcodebuild build -scheme CoreXray-Swift -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+
+  build-tvos:
+    # tvOS is a declared platform but nothing ever built it. This job keeps
+    # that promise: a missing tvOS slice in the downloaded xcframework or a
+    # non-tvOS API use fails here instead of in a consumer's project.
+    name: Build on tvOS
+    needs: [suite]
+    if: inputs.run-simulators
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+
+      - name: Build for tvOS Simulator
+        run: xcodebuild build -scheme CoreXray-Swift -destination 'generic/platform=tvOS Simulator' CODE_SIGNING_ALLOWED=NO

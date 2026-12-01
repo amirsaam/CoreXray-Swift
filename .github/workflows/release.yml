@@ -1,10 +1,16 @@
-name: Draft release notes
+name: Draft a Release
 
 # Cutting a release stays manual: push a bare <epoch>.<swift-major>.<swift-minor>
 # tag and this workflow drafts the release (named v<tag>) in the house format —
-# bold title, Core/Swift lines, NEW / CHANGES / FIXES, compare link. The
-# maintainer fills the three sections, then publishes the draft by hand.
-# The workflow never publishes anything itself.
+# bold title, Core/Swift lines, NEW / CHANGES / FIXES, compare link. The only
+# content it generates itself is the Core `vOld` → `vNew` line, read off the
+# engine pin diff against the previous tag. NEW/CHANGES/FIXES stay as
+# placeholders until publish time, when they are written from what actually
+# changed between the releases — never from commit messages. Verification
+# comes first via the shared suite: the draft is created only for commits
+# the suite proved green, guaranteed by `needs` instead of polling. The
+# maintainer fills the sections, then publishes the draft by hand. The
+# workflow never publishes anything itself.
 
 on:
   push:
@@ -15,8 +21,13 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify the tagged commit
+    uses: ./.github/workflows/verify.yml
+
   draft:
     name: Draft the release
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +49,13 @@ jobs:
           swift="${TAG#*.}"
           core="v$(grep -o 'releases/download/v[0-9.]*/' Package.swift | head -1 | sed 's#.*/v##; s#/$##')"
           prev=$(git tag --list '[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -vx "${TAG}" | head -1 || true)
+          # Engine pin at the previous release, so the Core line writes
+          # itself from the manifest diff. Everything else is filled in by
+          # hand before publishing.
+          old_core=""
+          if [ -n "${prev}" ]; then
+            old_core="v$(git show "${prev}:Package.swift" | grep -o 'releases/download/v[0-9.]*/' | head -1 | sed 's#.*/v##; s#/$##')"
+          fi
           {
             echo "**CoreXray ${TAG}**"
             echo
@@ -48,7 +66,11 @@ jobs:
             echo "- This release contains no new APIs"
             echo
             echo "**CHANGES**:"
-            echo "- This release contains no API/Core changes"
+            if [ -n "${old_core}" ] && [ "${old_core}" != "${core}" ]; then
+              echo "- Core \`${old_core}\` → \`${core}\`: engine pin update."
+            else
+              echo "- This release contains no API/Core changes"
+            fi
             echo
             echo "**FIXES**:"
             echo "- This release contains no bug fixes"
