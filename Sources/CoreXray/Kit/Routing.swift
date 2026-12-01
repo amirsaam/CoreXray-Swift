@@ -160,7 +160,8 @@ public struct XrayRouting: Sendable {
     public var rules: [XrayRoutingRule]
     /// Where unmatched traffic goes. Written as a trailing `network:
     /// "tcp,udp"` rule because the engine has no `final` field and rejects
-    /// a condition-less rule.
+    /// a condition-less rule. The DNS-relay default route is inserted ahead
+    /// of it, since this rule matches everything including relay traffic.
     public var final: XrayDestination?
 
     internal init(

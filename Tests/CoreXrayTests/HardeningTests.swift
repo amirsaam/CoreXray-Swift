@@ -959,6 +959,31 @@ final class HardeningTests: XCTestCase {
         XCTAssertEqual(env?["xray.tun.fd"], .string(""))
     }
 
+    func testUppercaseOnlyFDNotShadowedByBuild() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"XRAY_TUN_FD":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let config = try shared.newSession().build(.json(doc))
+        let env = try decoded(config.json).objectValue?["env"]?.objectValue
+        XCTAssertNil(
+            env?["xray.tun.fd"],
+            "an uppercase-only descriptor must not gain an empty canonical key that shadows it"
+        )
+        XCTAssertEqual(env?["XRAY_TUN_FD"], .string("7"))
+    }
+
+    func testPrepareDirectJSONPreservesUppercaseFD() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"XRAY_TUN_FD":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        XCTAssertEqual(
+            shared.newSession().prepareDirectJSON(doc), doc,
+            "an uppercase-only descriptor must pass through byte-identical"
+        )
+    }
+
+    func testPreflightAcceptsUppercaseFD() throws {
+        let doc = #"{"log":{"loglevel":"warning"},"env":{"XRAY_TUN_FD":"7"},"inbounds":[{"tag":"tunIn","protocol":"tun","listen":"127.0.0.1","settings":{"mtu":1500}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        let problems = try shared.newSession().preflightIssues(.json(doc))
+        XCTAssertTrue(problems.isEmpty, "unexpected problems: \(problems)")
+    }
+
     // MARK: - Audit R6 (review round 2): validate leaves process env alone
 
     func testValidateDoesNotApplyDocumentEnv() throws {

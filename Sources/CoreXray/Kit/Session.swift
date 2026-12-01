@@ -18,8 +18,9 @@ public struct XraySessionOptions {
     /// types pass through unchanged.
     public var credentials: XrayCredentials?
 
-    /// Device-wide capture through the engine TUN inbound. Appends a tun
-    /// inbound and merges xray.tun.fd into env. Nil means proxy mode.
+    /// Device-wide capture through the engine TUN inbound. Replaces any
+    /// same-tag `tun` inbound and merges `xray.tun.fd` into `env`.
+    /// Nil means proxy mode.
     /// Launch where the interface lives: NetworkExtension on iOS, app on macOS.
     public var tun: XrayTunEntry?
 
@@ -453,7 +454,8 @@ public final class XraySession: @unchecked Sendable {
     /// Stops this process's running engine instance. Safe when idle. The
     /// stop invalidates any timed-out start still settling, so its cleanup
     /// stands down. Stop first, then confirm with `isRunning()`; no guard
-    /// makes a stop wait for a launch still in flight.
+    /// makes a stop wait for a launch still in flight. Blocks while queued
+    /// behind lane work; from async code prefer `stopAsync()`.
     public func stop() throws {
         _ = nextGeneration()
         log("stopping engine")
@@ -733,8 +735,11 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Async variant of `stop()` with the same semantics.
-    private func stopAsync() async throws {
+    /// Async variant of `stop()`: suspends instead of blocking while the
+    /// stop waits its turn on the lane. Same replace-first semantics and
+    /// stamps. Prefer it from async contexts; like every bridge call it
+    /// cannot be interrupted once the bridge itself wedges.
+    public func stopAsync() async throws {
         _ = nextGeneration()
         log("stopping engine")
         do {
@@ -839,7 +844,10 @@ public final class XraySession: @unchecked Sendable {
     /// Starts a source like `start(_:options:)`, but gives up after
     /// `deadline` seconds and stops the half-started instance. Use from
     /// providers, where the system kills an overstaying start. Cancelling
-    /// shortens the wait the same way.
+    /// shortens the wait the same way. The deadline covers this call only,
+    /// including its internal build and replace-stop: assemble, preflight,
+    /// and asset downloads done beforehand run outside it, so do slow work
+    /// before calling (or cache the assembled document) in budgeted paths.
     ///
     /// The attempt runs on a detached waiter so the timeout can abandon it.
     /// The loser is abandoned; a timed-out launch settles and stops in the
@@ -1505,9 +1513,11 @@ public final class XraySession: @unchecked Sendable {
         }
     }
 
-    /// Routes `dokodemo-door` DNS-relay inbounds to `dns-out`. Appends one
-    /// rule per unclaimed relay tag; explicit routes win. Runs after the
-    /// transform and before the standard-outbound backfill.
+    /// Routes `dokodemo-door` DNS-relay inbounds to `dns-out`. Inserts one
+    /// rule per unclaimed relay tag at the front: relay traffic would
+    /// otherwise fall through to `final`, whose match-all rule is last.
+    /// Explicit routes win; only unclaimed tags are covered. Runs after
+    /// the transform and before the standard-outbound backfill.
     ///
     /// Only port-53 inbounds are routed. A settings-carrying inbound to any
     /// other port is a redirect and is left alone; an inbound with no
@@ -1535,11 +1545,15 @@ public final class XraySession: @unchecked Sendable {
         }
         let uncovered = relayTags.filter { !claimed.contains($0) }
         if !uncovered.isEmpty {
-            rules.append(.object([
+            // First, not last: the trailing `final` rule matches every
+            // connection, so an appended relay route would never fire.
+            // Inbound-scoped, so leading it claims no traffic a user rule
+            // could want.
+            rules.insert(.object([
                 "type": .string("field"),
                 "inboundTag": .array(uncovered.map(XrayJSONValue.string)),
                 "outboundTag": .string("dns-out"),
-            ]))
+            ]), at: 0)
             routing["rules"] = .array(rules)
             config["routing"] = .object(routing)
         }

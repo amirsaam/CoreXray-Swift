@@ -22,15 +22,22 @@ public struct XrayTunEntry: Sendable {
     /// Interface MTU. Defaults to 1500.
     public var mtu: Int
 
-    /// Address prefixes assigned to the interface. On macOS only IPv4 takes
-    /// effect. Nil leaves addressing to the platform.
+    /// Address prefixes for an interface the engine creates itself
+    /// (macOS); there, only IPv4 takes effect. With a handed-off
+    /// descriptor NetworkExtension owns addresses and routes, and the
+    /// engine does not use this for interface setup (see
+    /// proxy/tun/tun_darwin.go, provided-FD branch). Nil leaves
+    /// addressing to whoever creates the interface.
     public var gateway: [String]?
 
     /// Policy level for connections through this entry. Nil means 0.
     public var userLevel: Int?
 
-    /// Prefixes the engine adds to the system routing table. Nil means you
-    /// route manually.
+    /// Routing table prefixes to send. With a handed-off descriptor the
+    /// engine installs no system routes (NetworkExtension owns them);
+    /// keep this set anyway, since a table without an explicit
+    /// `autoOutboundsInterface` implies `"auto"`, which binds Xray's own
+    /// sockets outside the tunnel. Nil means no table is sent.
     public var autoSystemRoutingTable: [String]?
 
     /// XrayDNS servers the engine puts on the interface. Nil leaves interface
@@ -131,20 +138,29 @@ public struct XrayTunEntry: Sendable {
         config["env"] = .object(env)
     }
 
-    /// True when a `tun` inbound exists but no descriptor is named in `env`.
-    /// Non-string values count as named.
+    /// True when a `tun` inbound exists but no usable descriptor is named
+    /// in `env` under either spelling. The engine reads the dotted key
+    /// first, so an empty canonical key would shadow a real underscore
+    /// value: only an absent-or-empty pair counts as missing. Non-string
+    /// values count as named; preflight flags them as a construction bug.
     static func missingEnvFD(in config: XrayJSONObject) -> Bool {
         guard case .array(let inbounds) = config["inbounds"],
               inbounds.contains(where: { $0.objectValue?["protocol"]?.stringValue == "tun" })
         else { return false }
         let env = config["env"]?.objectValue ?? [:]
-        return env["xray.tun.fd"] == nil
+        for key in ["xray.tun.fd", "XRAY_TUN_FD"] {
+            guard let raw = env[key] else { continue }
+            guard case .string(let text) = raw else { return false }
+            if !text.isEmpty { return false }
+        }
+        return true
     }
 
     /// Backstop for tun documents with no named descriptor: writes an
     /// explicitly empty `xray.tun.fd` so the engine clears a descriptor a
     /// previous TUN session left in its cached copy. Empty still counts as
-    /// missing elsewhere.
+    /// missing elsewhere. Skipped when either spelling names a value, so
+    /// an empty canonical key never shadows a real underscore one.
     static func ensureEnvFD(in config: inout XrayJSONObject) {
         guard missingEnvFD(in: config) else { return }
         var env = config["env"]?.objectValue ?? [:]
@@ -201,6 +217,18 @@ extension Xray {
     /// capability-checked, so a renamed key throws `.invalidInput` instead
     /// of tripping an Objective-C exception. No public API exposes this
     /// value; re-verify every iOS release.
+    ///
+    /// The returned descriptor is unchecked beyond non-negativity. Callers
+    /// that need certainty can verify it before launching: the descriptor
+    /// is open when `fcntl(fd, F_GETFD)` succeeds, writable when its
+    /// access mode (`fcntl(fd, F_GETFL) & O_ACCMODE`) is `O_RDWR`, and a
+    /// utun interface when a `getsockopt` for `UTUN_OPT_IFNAME` (level
+    /// `SYSPROTO_CONTROL`) returns a name starting with `utun`. Both
+    /// constants are absent from the iOS Swift headers, so declare them
+    /// from Darwin's sys/sys_domain.h (`2`) and net/if_utun.h (`2`).
+    /// Callers that must avoid private API entirely can bridge packets
+    /// instead: pump `packetFlow.readPackets`/`writePackets` through one
+    /// end of a socketpair and hand the engine the other end.
     public func providerFileDescriptor(from packetFlow: NSObject) throws -> Int32 {
         guard packetFlow.responds(to: NSSelectorFromString("socket")),
               let socket = packetFlow.value(forKey: "socket") as? NSObject,

@@ -208,6 +208,28 @@ final class AuditFixTests: XCTestCase {
         XCTAssertEqual(relayRules.count, 1)
     }
 
+    func testDNSRelayRoutePrecedesFinalRule() throws {
+        let json = #"{"inbounds":[{"tag":"dns-in","protocol":"dokodemo-door","listen":"127.0.0.1","port":1053,"settings":{"address":"1.1.1.1","port":53,"network":"udp"}}],"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"p","protocol":"vless"}]}"#
+        let config = try Xray.shared.newSession().build(
+            .json(json),
+            options: Xray.shared.options(routing: Xray.shared.routing(final: .proxy))
+        )
+        let rules = try decoded(config.json)["routing"]?["rules"]?.arrayValue ?? []
+        let relayIndex = rules.firstIndex(where: {
+            $0["inboundTag"]?.arrayValue?.compactMap { $0.stringValue } == ["dns-in"]
+                && $0["outboundTag"]?.stringValue == "dns-out"
+        })
+        // The final catch-all is the trailing network-only rule.
+        let finalIndex = rules.indices.last(where: {
+            rules[$0]["network"]?.stringValue == "tcp,udp"
+        })
+        XCTAssertEqual(relayIndex, 0, "the relay route must come first so the final catch-all never claims relay traffic")
+        XCTAssertNotNil(finalIndex)
+        if let relayIndex, let finalIndex {
+            XCTAssertLessThan(relayIndex, finalIndex)
+        }
+    }
+
     // MARK: - M5: ping sentinel delays read as zero
 
     func testPingFailureNormalizesSentinelDelay() throws {
