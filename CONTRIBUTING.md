@@ -54,7 +54,7 @@ git push origin main 261109.1.1
 The tag always points at a commit that names the release; never tag a code
 commit directly.
 
-The push drafts the release (`Draft a Release` workflow): first the shared
+The push drafts the release (`Release` workflow): first the shared
 `verify.yml` suite proves the tagged commit green, then a **draft** named
 `v261109.1.1` is created in the house format, with a bold title, Core/Swift
 lines, `NEW` / `CHANGES` / `FIXES`, and a Full Changelog compare link. The

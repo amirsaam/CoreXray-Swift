@@ -104,7 +104,7 @@ Use `fix(scope):` for bug fixes and `chore(scope):` for maintenance tasks
   `chore: tag <version>` (empty commit) + the bare version tag. The tag
   always points at a commit that names the release; never tag a code
   commit directly.
-- Tag push drafts the release via `verify.yml` → `Draft a Release`, with an
+- Tag push drafts the release via `verify.yml` → `Release`, with an
   auto Core `vOld` → `vNew` line. NEW/CHANGES/FIXES are filled by hand **from
   the behavioral diff between releases, never from commit messages**, then
   published by hand. The workflow never publishes.

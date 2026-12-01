@@ -1,4 +1,4 @@
-name: Draft a Release
+name: Release
 
 # Cutting a release stays manual: push a bare <epoch>.<swift-major>.<swift-minor>
 # tag and this workflow drafts the release (named v<tag>) in the house format —
@@ -22,11 +22,11 @@ permissions:
 
 jobs:
   verify:
-    name: Verify the tagged commit
+    name: Verify
     uses: ./.github/workflows/verify.yml
 
   draft:
-    name: Draft the release
+    name: Draft
     needs: [verify]
     runs-on: ubuntu-latest
     steps:
