@@ -31,7 +31,7 @@ jobs:
   suite:
     name: Build on macOS + Tests
     if: inputs.run-suite
-    runs-on: self-hosted
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,7 +49,7 @@ jobs:
     name: Build on iOS
     needs: [suite]
     if: inputs.run-simulators
-    runs-on: self-hosted
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,7 +65,7 @@ jobs:
     name: Build on tvOS
     needs: [suite]
     if: inputs.run-simulators
-    runs-on: self-hosted
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
