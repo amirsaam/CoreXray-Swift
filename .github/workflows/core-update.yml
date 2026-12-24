@@ -83,10 +83,15 @@ jobs:
           import zipfile
 
           archive = zipfile.ZipFile("/tmp/libxray-apple-cgo.zip")
-          try:
-              info = archive.read("LibXray.xcframework/Info.plist")
-          except KeyError:
-              sys.exit("LibXray.xcframework/Info.plist missing from asset")
+          candidates = [
+              name for name in archive.namelist()
+              if name.endswith("LibXray.xcframework/Info.plist")
+          ]
+          if len(candidates) != 1:
+              sys.exit(
+                  f"expected exactly one LibXray.xcframework/Info.plist in asset, found {len(candidates)}"
+              )
+          info = archive.read(candidates[0])
           identifiers = [
               entry.get("LibraryIdentifier", "")
               for entry in plistlib.loads(info).get("AvailableLibraries", [])
