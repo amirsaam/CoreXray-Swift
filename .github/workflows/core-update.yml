@@ -1,11 +1,16 @@
 name: Core Update Check
 
 # Nightly (or manual) check: if XTLS/libXray published something newer than
-# the release pinned in Package.swift, hash its asset, rewrite the manifest
-# on a core/v<version> branch, and open a PR carrying upstream's release
-# notes. Merging the PR only moves the pin — releases are cut by hand as
-# <epoch>.<swift-major>.<swift-minor> tags, so this workflow never tags,
-# never publishes, and never commits to main.
+# the release pinned in Package.swift, hash its asset and validate the
+# xcframework slices, compile-probe the bumped pin on macOS, then push one
+# rolling branch and run the shared verify suite against it. The PR is
+# published only after verification, as ready when green and as draft when
+# the bump broke the build or changed behavior — failed verification never
+# produces a ready PR. All releases share that single rolling PR: a newer
+# release refreshes it instead of opening another. Merging the PR only
+# moves the pin — releases are cut by hand as <epoch>.<swift-major>.<minor>
+# tags, so this workflow never tags, never publishes, and never commits
+# directly to main.
 
 on:
   schedule:
@@ -22,11 +27,14 @@ concurrency:
 
 jobs:
   propose:
-    name: Check upstream and open a PR
+    name: Check upstream and hash the asset
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.check.outputs.changed }}
       version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      current: ${{ steps.check.outputs.current }}
+      checksum: ${{ steps.asset.outputs.checksum }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +47,7 @@ jobs:
           pinned=$(grep -o 'releases/download/v[0-9.]*/' Package.swift | head -1 | sed 's#.*/v##; s#/$##')
           latest=$(gh api repos/XTLS/libXray/releases/latest --jq .tag_name)
           echo "pinned=v${pinned} latest=${latest}"
+          echo "current=v${pinned}" >> "$GITHUB_OUTPUT"
           if [ "${latest}" = "v${pinned}" ]; then
             echo "Pin already matches upstream latest; nothing to do."
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -56,7 +65,7 @@ jobs:
           echo "version=${latest#v}" >> "$GITHUB_OUTPUT"
           echo "tag=${latest}" >> "$GITHUB_OUTPUT"
 
-      - name: Hash upstream's libxray-apple-cgo.zip
+      - name: Hash upstream's libxray-apple-cgo.zip and validate its slices
         id: asset
         if: steps.check.outputs.changed == 'true'
         env:
@@ -66,53 +75,151 @@ jobs:
           url="https://github.com/XTLS/libXray/releases/download/v${VERSION}/libxray-apple-cgo.zip"
           curl -sSL --retry 3 -o /tmp/libxray-apple-cgo.zip "$url"
 
-          # Fail loudly if the asset layout changed upstream.
-          unzip -Z1 /tmp/libxray-apple-cgo.zip | grep -q "LibXray.xcframework/"
+          # Fail loudly before any branch exists if the asset layout changed
+          # upstream or a required platform slice went missing.
+          python3 - <<'PY'
+          import plistlib
+          import sys
+          import zipfile
+
+          archive = zipfile.ZipFile("/tmp/libxray-apple-cgo.zip")
+          try:
+              info = archive.read("LibXray.xcframework/Info.plist")
+          except KeyError:
+              sys.exit("LibXray.xcframework/Info.plist missing from asset")
+          identifiers = [
+              entry.get("LibraryIdentifier", "")
+              for entry in plistlib.loads(info).get("AvailableLibraries", [])
+          ]
+          print("slices:", ", ".join(identifiers))
+          for platform in ("macos", "ios", "tvos"):
+              if not any(platform in identifier for identifier in identifiers):
+                  sys.exit(f"no {platform} slice in LibXray.xcframework")
+          PY
 
           checksum=$(sha256sum /tmp/libxray-apple-cgo.zip | cut -d" " -f1)
           echo "SHA-256: $checksum"
           echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
 
-      - name: Push branch and open (or refresh) the PR
-        if: steps.check.outputs.changed == 'true'
+  probe:
+    # Compile-probe the bumped pin in a scratch checkout before any branch
+    # or PR exists. A probe failure fails the check and leaves the current
+    # pin untouched — no draft PR is opened for an engine that does not
+    # even compile against this Swift layer.
+    name: Probe the bumped pin
+    needs: propose
+    if: needs.propose.outputs.changed == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply the pin and build
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.check.outputs.version }}
-          TAG: ${{ steps.check.outputs.tag }}
-          CHECKSUM: ${{ steps.asset.outputs.checksum }}
+          VERSION: ${{ needs.propose.outputs.version }}
+          CHECKSUM: ${{ needs.propose.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          python3 scripts/update_package.py --version "${VERSION}" --checksum "${CHECKSUM}"
+          swift build -Xswiftc -warnings-as-errors
+
+  push:
+    name: Push the rolling bump branch
+    needs: probe
+    if: needs.propose.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Commit the pin and push with lease
+        env:
+          VERSION: ${{ needs.propose.outputs.version }}
+          TAG: ${{ needs.propose.outputs.tag }}
+          CHECKSUM: ${{ needs.propose.outputs.checksum }}
         run: |
           set -euo pipefail
           git config user.name "corexray-updater"
           git config user.email "actions@users.noreply.github.com"
-          branch="core/${TAG}"
+          branch="chore/core-update"
+          git checkout -B "${branch}"
+          python3 scripts/update_package.py --version "${VERSION}" --checksum "${CHECKSUM}"
+          git add Package.swift
+          if git diff --cached --quiet; then
+            echo "Already at ${TAG}; nothing to push."
+            exit 0
+          fi
+          git commit -m "Pin core ${TAG}"
 
-          # One core-update PR at a time: close any older one still open.
+          # Refresh the same branch when another release arrives. The lease
+          # is the remote tip read in this run, so a concurrent change
+          # stops the push instead of being overwritten.
+          remote_tip=$(git ls-remote origin "refs/heads/${branch}" | awk 'NR == 1 {print $1}')
+          if [ -n "${remote_tip}" ]; then
+            git push --force-with-lease="refs/heads/${branch}:${remote_tip}" -u origin "HEAD:refs/heads/${branch}"
+          else
+            git push -u origin "${branch}"
+          fi
+
+  verify:
+    # The suite runs here, inside the bump workflow. PRs opened with
+    # GITHUB_TOKEN do not trigger push/pull_request workflows (GitHub
+    # limitation), so without this job a new engine binary would merge
+    # with no build or test run behind it.
+    name: Verify the bumped pin
+    needs: push
+    if: needs.propose.outputs.changed == 'true'
+    uses: ./.github/workflows/verify.yml
+    with:
+      ref: chore/core-update
+      run-suite: true
+      # The xcframework itself changed here, so the simulator slice guard
+      # runs too — a bumped engine missing its tvOS slice must fail the
+      # bump, not a consumer's project.
+      run-simulators: true
+
+  publish:
+    name: Publish the single updater PR
+    needs: [propose, push, verify]
+    # Runs after verification even when it failed (`always()`), so the PR
+    # always reflects the verdict: ready when green, draft when red. A
+    # cancelled run publishes nothing.
+    if: ${{ always() && !cancelled() && needs.push.result == 'success' && needs.propose.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish the rolling PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.propose.outputs.tag }}
+          VERSION: ${{ needs.propose.outputs.version }}
+          CURRENT: ${{ needs.propose.outputs.current }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          set -euo pipefail
+          branch="chore/core-update"
+          title="Core ${TAG}"
+          if [ "${VERIFY_RESULT}" = "success" ]; then
+            status="ready"
+          else
+            status="draft"
+          fi
+
+          # Migrate away from the old per-version branches.
           for old in $(gh pr list --state open --json headRefName --jq '.[].headRefName | select(startswith("core/v"))'); do
-            if [ "${old}" != "${branch}" ]; then
-              num=$(gh pr list --head "${old}" --state open --json number --jq '.[0].number // empty')
-              if [ -n "${num}" ]; then
-                gh pr close "${num}" --comment "Superseded by the check for ${TAG}."
-                git push origin --delete "${old}" || true
-              fi
+            num=$(gh pr list --head "${old}" --state open --json number --jq '.[0].number // empty')
+            if [ -n "${num}" ]; then
+              gh pr close "${num}" --comment "Superseded by the single rolling core-update PR for ${TAG}."
+              git push origin --delete "${old}" || true
             fi
           done
 
-          if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
-            git fetch origin "${branch}"
-            git checkout "${branch}"
-          else
-            git checkout -b "${branch}"
-          fi
-          python3 scripts/update_package.py --version "${VERSION}" --checksum "${CHECKSUM}"
-          git add Package.swift
-          if ! git diff --cached --quiet; then
-            git commit -m "Pin core ${TAG}"
-          fi
-          git push -u origin "${branch}"
-
-          if [ -n "$(gh pr list --head "${branch}" --state open --json number --jq '.[0] // empty')" ]; then
-            echo "PR for ${TAG} already open; branch refreshed."
-            exit 0
+          # A stable head lets a later release reuse the same PR. Ambiguous
+          # ownership fails closed: never take over another PR.
+          existing=$(gh pr list --head "${branch}" --state open --limit 2 --json url,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .url')
+          existing_count=$(printf '%s\n' "${existing}" | awk 'NF {count++} END {print count+0}')
+          if [ "${existing_count}" -gt 1 ]; then
+            echo "More than one PR uses ${branch}; close the extra PR before running the updater." >&2
+            exit 1
           fi
 
           epoch=$(echo "${VERSION}" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
@@ -125,12 +232,14 @@ jobs:
             src="XTLS/libXray"
           fi
           {
-            echo "Pins the engine to XTLS/libXray ${TAG}."
+            echo "Moves the engine pin from \`${CURRENT}\` to XTLS/libXray \`${TAG}\`."
             echo
             echo "- \`Package.swift\`: url + SHA-256 checksum (two lines, nothing else)."
             echo "- Suggested epoch for the release tag: \`${epoch}\`, as in \`${epoch}.<swift-major>.<swift-minor>\`."
-            echo "- This workflow's verify job builds and tests the bumped pin on macOS,"
-            echo "  including the apiVersion tripwire (the PR's own Checks stay empty:"
+            echo "- This is the updater's single rolling PR; the next release refreshes it instead of opening another."
+            echo "- Comparison: https://github.com/XTLS/Xray-core/compare/${CURRENT}...${TAG}"
+            echo "- Build and test on this run: \`${status}\`. A draft means upstream broke the build or changed behavior."
+            echo "- The full suite runs in this workflow (the PR's own Checks stay empty:"
             echo "  GitHub does not run workflows for token-opened PRs)."
             echo
             echo "Merging this PR does **not** release anything. To release after merge,"
@@ -146,21 +255,19 @@ jobs:
             # Translation helper itself broke; the raw notes still go in.
             printf 'Upstream %s release notes for %s follow below.\n\n%s\n' "${src}" "${TAG}" "${notes}" >> /tmp/pr-body.md
           fi
-          gh pr create --head "${branch}" --base main --title "Core ${TAG}" --body-file /tmp/pr-body.md
 
-  verify:
-    # The suite runs here, inside the bump workflow. PRs opened with
-    # GITHUB_TOKEN do not trigger push/pull_request workflows (GitHub
-    # limitation), so without this job a new engine binary would merge
-    # with no build or test run behind it.
-    name: Verify the bumped pin
-    needs: propose
-    if: needs.propose.outputs.changed == 'true'
-    uses: ./.github/workflows/verify.yml
-    with:
-      ref: core/v${{ needs.propose.outputs.version }}
-      run-suite: true
-      # The xcframework itself changed here, so the simulator slice guard
-      # runs too — a bumped engine missing its tvOS slice must fail the
-      # bump, not a consumer's project.
-      run-simulators: true
+          if [ -n "${existing}" ]; then
+            gh pr edit "${existing}" --base main --title "${title}" --body-file /tmp/pr-body.md
+            if [ "${status}" = "ready" ]; then
+              gh pr ready "${existing}"
+            else
+              gh pr ready --undo "${existing}"
+            fi
+            echo "Refreshed the rolling updater PR: ${existing} (${status})"
+          else
+            args=(--head "${branch}" --base main --title "${title}" --body-file /tmp/pr-body.md)
+            if [ "${status}" != "ready" ]; then
+              args+=(--draft)
+            fi
+            gh pr create "${args[@]}"
+          fi
