@@ -33,7 +33,7 @@ jobs:
     if: inputs.run-suite
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
 
@@ -51,7 +51,7 @@ jobs:
     if: inputs.run-simulators
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
 
@@ -67,7 +67,7 @@ jobs:
     if: inputs.run-simulators
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
 

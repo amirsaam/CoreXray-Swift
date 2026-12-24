@@ -36,7 +36,7 @@ jobs:
       current: ${{ steps.check.outputs.current }}
       checksum: ${{ steps.asset.outputs.checksum }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compare pinned core with upstream latest
         id: check
@@ -116,7 +116,7 @@ jobs:
     if: needs.propose.outputs.changed == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Apply the pin and build
         env:
@@ -133,7 +133,7 @@ jobs:
     if: needs.propose.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Commit the pin and push with lease
         env:
@@ -190,7 +190,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.push.result == 'success' && needs.propose.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Publish the rolling PR
         env:
