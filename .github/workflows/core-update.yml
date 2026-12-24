@@ -129,7 +129,7 @@ jobs:
 
   push:
     name: Push the rolling bump branch
-    needs: probe
+    needs: [propose, probe]
     if: needs.propose.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -170,7 +170,7 @@ jobs:
     # limitation), so without this job a new engine binary would merge
     # with no build or test run behind it.
     name: Verify the bumped pin
-    needs: push
+    needs: [propose, push]
     if: needs.propose.outputs.changed == 'true'
     uses: ./.github/workflows/verify.yml
     with:
