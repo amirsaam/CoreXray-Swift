@@ -20,8 +20,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "LibXray",
-            url: "https://github.com/XTLS/libXray/releases/download/v26.11.9/libxray-apple-cgo.zip",
-            checksum: "7c58346709f1856782a48d8f9926fb815c8ad1bbaf9e5d9dec4ee0cd1f41ed6f"
+            url: "https://github.com/XTLS/libXray/releases/download/v26.12.22/libxray-apple-cgo.zip",
+            checksum: "ad08b4efd2f47db48256fb65e0efa2d5b70ebfe6072cfc0f5273320d760c5de2"
         ),
         .target(
             name: "CoreXray",
